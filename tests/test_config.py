@@ -10,6 +10,7 @@ from researcher.config import (
     DEFAULT_ENDPOINT,
     DEFAULT_EVALUATOR_MODEL_ID,
     DEFAULT_FLASH_MODEL_ID,
+    DEFAULT_MAX_INITIAL_QUERIES,
     DEFAULT_MAX_PAPERS,
     DEFAULT_TIME_LIMIT,
     ConfigError,
@@ -41,10 +42,61 @@ def config_file(tmp_path: Path) -> Path:
 def test_builtin_defaults(empty_xdg: Path) -> None:
     settings = resolve_settings()
     assert settings.max_papers == 25
+    assert settings.max_initial_queries == 10
     assert settings.time_limit == "1h"
     assert settings.time_limit_seconds == 3600.0
     assert DEFAULT_MAX_PAPERS == 25
+    assert DEFAULT_MAX_INITIAL_QUERIES == 10
     assert DEFAULT_TIME_LIMIT == "1h"
+
+
+def test_max_initial_queries_is_configured_at_the_top_level(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text("max_initial_queries = 14\n", encoding="utf-8")
+    settings = resolve_settings(path)
+    assert settings.max_initial_queries == 14
+    # The query limit does not disturb the neighbouring defaults.
+    assert settings.max_papers == DEFAULT_MAX_PAPERS
+    assert settings.time_limit == DEFAULT_TIME_LIMIT
+
+
+def test_cli_overrides_keep_the_configured_max_initial_queries(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text("max_initial_queries = 7\n", encoding="utf-8")
+    assert resolve_settings(path, max_papers=40).max_initial_queries == 7
+
+
+@pytest.mark.parametrize("value", [0, -3])
+def test_non_positive_max_initial_queries_is_rejected(
+    tmp_path: Path, value: int
+) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(f"max_initial_queries = {value}\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="Expected `int` >= 1"):
+        resolve_settings(path)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"), [("true", "bool"), ('"10"', "str"), ("2.5", "float")]
+)
+def test_wrong_max_initial_queries_type_is_rejected(
+    tmp_path: Path, value: str, expected: str
+) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(f"max_initial_queries = {value}\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match=f"Expected `int`, got `{expected}`"):
+        resolve_settings(path)
+
+
+def test_initial_query_count_alias_is_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text("initial_query_count = 10\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="unknown field `initial_query_count`"):
+        resolve_settings(path)
 
 
 def test_missing_default_config_uses_defaults(empty_xdg: Path) -> None:

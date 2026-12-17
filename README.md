@@ -16,6 +16,15 @@ uv run researcher question.md --config ./config.toml
 Directory input reads its `question.md`.
 Question IDs are SHA-256 hashes of the exact UTF-8 file bytes, independent of the file path and configuration overrides.
 
+A research brief can describe the question and relevance criteria in prose.
+The search-planning task generates up to ten short keyword queries by default.
+It can return fewer when additional queries would only rephrase existing ones.
+Set `max_initial_queries` in `config.toml` to change the limit to any positive integer.
+Name starting papers anywhere in the brief, for example, “Start with Attention Is All You Need.”
+For several papers, you can list titles, DOIs or other references under `## Seed papers`.
+The evaluator uses context to distinguish starting papers from background citations and examples.
+The CLI does not run search planning yet.
+
 Configuration is read from `$XDG_CONFIG_HOME/researcher/config.toml` only when `XDG_CONFIG_HOME` is set and non-empty.
 There is no home-directory fallback.
 An unset configuration directory or missing default file uses built-in defaults; an explicitly supplied `--config` file must exist.
@@ -24,6 +33,7 @@ CLI options override TOML settings, which override built-in defaults:
 ```toml
 max_papers = 25
 time_limit = "1h"
+max_initial_queries = 10
 ```
 
 TOML is loaded into a typed `msgspec` schema, which rejects unknown settings and invalid field types.
@@ -145,7 +155,8 @@ The Python dataclasses are query results, while primary and foreign keys are def
 Use `record_question()` to store a loaded brief by its content hash and `question_text()` to retrieve it.
 `record_screening()` and `record_assessment()` retain the first completed result for each brief and paper, including rejections.
 `get_screening()` and `get_assessment()` return `None` when no result is stored.
-Only approved assessments retain an explanation and can include a suggested PDF filename.
+The evaluator must supply both an explanation and a suggested PDF filename for every approval.
+Rejections retain neither field.
 `decision_counts()` reports how many distinct questions checked and approved a paper at each of the two stages.
 
 ## Development

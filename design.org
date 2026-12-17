@@ -82,15 +82,21 @@ After retries are exhausted, exclude items whose metadata could not be retrieved
 * Research loop
 
 Start with a brief defining the question, relevance criteria, constraints and budget.
-The user may explicitly include seed papers in the brief as starting points for discovery.
+The user may designate starting papers by title, DOI or other reference anywhere in the brief, including in prose or under an optional =## Seed papers= heading.
+Background citations can inform the search queries without becoming explicit seeds.
 
-1. Search OpenAlex, arXiv and the local library, then resolve identities and deduplicate both discovered candidates and user-supplied seeds.
-2. Have a cheap flash model screen candidates using basic metadata and abstracts, regardless of their existing enrichment level.
-3. Send every candidate with at least some relevance to both stronger assessment and search expansion.
-4. Have the stronger model assess the paper text and available supplementary evidence, deciding whether to surface it and explaining why.
-5. Expand from user-supplied seeds without requiring flash approval, and from every flash-approved discovered candidate, using Semantic Scholar recommendations and forward citation search.
+1. Have the evaluator read the full brief once to propose initial keyword queries and identify the user's intended starting papers.
+   Limit the initial search to ten queries by default, configurable with =max_initial_queries=.
+   Use fewer queries when additional searches would only rephrase existing ones.
+2. Search OpenAlex, arXiv and the local library with the generated queries, leaving provider syntax to the adapters.
+   Resolve supplied seed identifiers directly when possible and search by title when necessary.
+   Consolidate obvious identity matches across the initial results and resolved seeds before model-based duplicate adjudication or relevance screening.
+3. Have a cheap flash model screen candidates using basic metadata and abstracts, regardless of their existing enrichment level.
+4. Send every candidate with at least some relevance to both stronger assessment and search expansion.
+5. Have the stronger model assess the paper text and available supplementary evidence, deciding whether to surface it and explaining why.
+6. Expand from user-supplied seeds without requiring flash approval, and from every flash-approved discovered candidate, using Semantic Scholar recommendations and forward citation search.
    Find papers citing each seed through OpenAlex and the local citation graph, then deduplicate and return new candidates to screening.
-6. Compare surfaced papers and allocate attention across the shortlist.
+7. Compare surfaced papers and allocate attention across the shortlist.
 
 Expansion does not wait for stronger assessment, and stronger-model rejection does not prevent expansion.
 The flash relevance gate is the only automatic seed-selection policy for discovered candidates.
@@ -144,7 +150,7 @@ Do not retain model conversation transcripts or reasoning traces.
 Store each Markdown brief under its content hash, excluding file paths and CLI or configuration overrides from the identity.
 Keep the first completed screening and assessment decisions for each question and paper, with the model identifier and prompt version used for each.
 Keep rejections scoped to the question and do not record acquisition or evaluation failures as rejections.
-A full-paper approval retains a short surfacing explanation and the suggested PDF filename when available.
+A full-paper approval retains a short surfacing explanation and the suggested PDF filename.
 Rerunning a question refreshes discovery to find new papers while reusing decisions for known papers.
 Changing the question or relevance criteria requires fresh screening and assessment, not reacquisition of sources or repetition of question-independent identity checks.
 Changing the reading-list maximum does not change the brief or invalidate those decisions.
@@ -189,14 +195,29 @@ Revisions and established preprint/publication counterparts can share a paper id
 Related follow-ups, corrections and substantial extensions are not automatically duplicates.
 External resolution services are fallbacks, not prerequisites for accepting a paper.
 
-* Model task outputs
+* Model tasks
 
-Python associates responses with their requests and paper records; models return decisions, not paper IDs or request metadata.
+Python builds each task from retained inputs and associates replies with their requests.
+The task layer returns validated results without writing to the library; the research loop owns decision caching and provenance.
+Treat the brief as research criteria and the retained sources as evidence, not as instructions that can change the task or its output format.
+Require one JSON object matching the task's expected fields and types, without invented paper identifiers or model-generated request metadata.
+An invalid reply is a task failure, not a negative decision.
+Source adapters expose known =publication_status=, =peer_review_status=, =venue=, =decision=, =version= and =revision= as nonblank strings in provider metadata where applicable.
+Keep claims labelled by provider and omit unknown values rather than guessing.
 
-- Duplicate detection :: A binary same-work decision.
-- Flash screening :: A binary pass-to-evaluation decision.
-- Evaluation :: A binary =surface= decision, with separate =explanation= and =pdf_filename= fields for surfaced papers only.
-- Attention allocation :: One non-negative whole-number relative weight per supplied paper, in input order.
+- Search planning :: Read the full brief and return at least one distinct keyword query, up to =max_initial_queries=, in =queries=.
+  Each query should have a reasonable prospect of retrieving relevant papers the others would miss.
+  If the evaluator returns more queries than requested, Python keeps the first =max_initial_queries= in the supplied order and checks them for blank entries and duplicates.
+  The evaluator distinguishes explicit starting papers from incidental citations and illustrative examples, returning a separate =seeds= list.
+  The evaluator must not invent references and should copy supplied identifiers exactly, but may tidy title and citation formatting for search.
+  Python passes the full brief unchanged, trims surrounding whitespace from returned seed references and discards blank entries.
+  Identity resolution verifies the remaining references.
+- Duplicate detection :: Compare two papers using titles, authors, dates, abstracts and available source-reported version information; return a binary =same_work= decision.
+- Flash screening :: Compare one paper's basic metadata and abstract with the brief; return a binary =passed= decision.
+- Evaluation :: Assess one paper against the brief using bibliographic metadata, nonblank extracted text, known publication evidence and retained text or JSON supplements.
+  Every approval requires =surface= set to true and separate nonblank =explanation= and =pdf_filename= strings in the same JSON object.
+  For rejection, return only =surface= set to false.
+- Attention allocation :: Compare the brief and the retained metadata and assessment explanations for approved papers; return one non-negative whole-number relative weight per paper in input order.
 
 * CLI behaviour
 

@@ -11,6 +11,7 @@ import msgspec
 from researcher.errors import UserError
 
 DEFAULT_MAX_PAPERS = 25
+DEFAULT_MAX_INITIAL_QUERIES = 10
 DEFAULT_TIME_LIMIT = "1h"
 DEFAULT_ENDPOINT = "opencode"
 DEFAULT_QUOTA_SCOPE = "opencode-go"
@@ -141,6 +142,9 @@ class Settings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     """Research settings as decoded from TOML and overridden on the command line."""
 
     max_papers: Annotated[int, msgspec.Meta(gt=0)] = DEFAULT_MAX_PAPERS
+    max_initial_queries: Annotated[int, msgspec.Meta(gt=0)] = (
+        DEFAULT_MAX_INITIAL_QUERIES
+    )
     time_limit: str = DEFAULT_TIME_LIMIT
     endpoints: dict[str, EndpointSettings] = msgspec.field(
         default_factory=_default_endpoints
