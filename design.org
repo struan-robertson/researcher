@@ -39,7 +39,12 @@ Use Chat Completions for both defaults and share their OpenCode Go quota.
 Using DeepSeek V4.1 Flash through OpenCode Go requires the workspace's Global region setting.
 Keep model identifiers and settings in configuration rather than prompts, and validate task outputs locally.
 
+The research engine can add a search result or request a paper without first checking whether the library already contains it.
+The library decides which records describe the same paper and what information to fetch.
+The storage layer manages SQLite transactions and artefact files without contacting external services.
 Use SQLite for paper identities, metadata, citation edges, provenance and operational state.
+Search and filter papers in SQLite, returning only the rows and fields each operation needs.
+Do not expose a storage method that loads the entire library for filtering in Python.
 Default the shared database and artefact store to the per-user XDG data directory, independent of the installation and working directories.
 Keep PDFs and substantial extracted text in managed artefact storage referenced by the database.
 Address artefacts by SHA-256 content hashes so identical inputs share a stored file.
@@ -47,7 +52,9 @@ Download artefacts asynchronously through the artefact store using the shared HT
 Hash completed downloads and publish them by renaming them to their digest paths without copying them.
 Copy local file imports into staging before publishing them under their digest, leaving originals unchanged.
 All model task data, including the research brief and working decisions, comes from database records and referenced artefacts.
-A read-through data layer completes and stores any outstanding acquisition for the requested enrichment level before returning its inputs.
+When the engine requests a paper by external identifier, the library looks it up locally first.
+If the paper is absent, the library fetches its metadata from the relevant source and stores it.
+In either case, the library fetches and stores any missing material required for the requested enrichment level before returning the paper.
 Python formats the stored data for each task, selecting only the inputs specified for that task's level.
 Continuation reuses stored sources and decisions rather than restoring workflow snapshots.
 A GUI, server, agent runtime and agent-facing integrations such as MCP are outside Stage 1.
@@ -90,12 +97,14 @@ Background citations can inform the search queries without becoming explicit see
    Use fewer queries when additional searches would only rephrase existing ones.
 2. Search OpenAlex, arXiv and the local library with the generated queries, leaving provider syntax to the adapters.
    Resolve supplied seed identifiers directly when possible and search by title when necessary.
-   Consolidate obvious identity matches across the initial results and resolved seeds before model-based duplicate adjudication or relevance screening.
+   Add search results and seed papers to the library, matching them by identifier as they arrive.
+   Before screening, check for duplicates that the identifiers missed.
 3. Have a cheap flash model screen candidates using basic metadata and abstracts, regardless of their existing enrichment level.
 4. Send every candidate with at least some relevance to both stronger assessment and search expansion.
 5. Have the stronger model assess the paper text and available supplementary evidence, deciding whether to surface it and explaining why.
 6. Expand from user-supplied seeds without requiring flash approval, and from every flash-approved discovered candidate, using Semantic Scholar recommendations and forward citation search.
-   Find papers citing each seed through OpenAlex and the local citation graph, then deduplicate and return new candidates to screening.
+   Find papers citing each seed through OpenAlex and the local citation graph.
+   Add the recommendations and citing papers to the library and repeat the duplicate check before screening.
 7. Compare surfaced papers and allocate attention across the shortlist.
 
 Expansion does not wait for stronger assessment, and stronger-model rejection does not prevent expansion.
@@ -177,19 +186,113 @@ Extract PDF text locally, preserving page boundaries, headings and tables where 
 Stage 1 evaluation is text-only, without OCR or image-based figure interpretation.
 
 The library is durable, with no automatic eviction, expiry or freshness-driven refetching.
-Source revisions require an explicit update rather than silent replacement.
+Stage 1 does not replace retained metadata or source snapshots when a provider revises a record.
 Adding a metadata source includes completing a targeted backfill for papers at or above its enrichment level before normal operation resumes, without reacquiring existing sources or rerunning model assessments.
 Searching for additional papers or citation relationships remains separate from reacquiring assessment inputs.
 
 * Identity and deduplication
 
-Deduplication is owned locally, with a stable internal paper ID linked to external identifiers.
-Use normalised identifier matches and consistent source-reported cross-links first.
-For unresolved records, compare titles, authors, dates and version information to identify plausible duplicates.
+Each paper has one internal library ID and may have several external identifiers.
+The library matches papers by identifier as it receives them.
+Before each round of screening it checks for duplicates that lack a common identifier.
 
-Use the flash model to decide whether plausible duplicates are the same work, using retained metadata and abstracts.
-Its decision is binary, with no justification required.
-Merge matching records while preserving their external identifiers, citation relationships and source provenance.
+** Matching identifiers
+
+Use the same ingestion operation for paper records from searches, citation lookups, recommendations and enrichment.
+When enriching a known paper, include its library ID alongside any identifiers supplied by the source.
+For example, an OpenAlex search result may include a title, authors, a DOI and an OpenAlex ID.
+If the DOI matches an existing record, the library adds the OpenAlex ID to that record rather than creating a second one.
+Only use identifiers that the source assigns to the paper itself, not those of papers it cites or recommends.
+
+The library normalises the identifiers for the whole batch before writing any records.
+It passes each =Candidate= to storage with its expanded identifiers and any local ID resolved to the current survivor.
+
+Normalise identifiers as follows:
+
+- DOI :: Strip =doi:= or the resolver URL, decode URI escapes once and convert ASCII letters to lower case.
+  Preserve punctuation and non-ASCII characters.
+- arXiv :: Remove the two-letter subject class from legacy identifiers, so =math.CA/0611800v2= becomes =math/0611800v2=.
+  Preserve the spelling and case of the archive name.
+  Given either an arXiv ID or its arXiv DOI, store both the unversioned article ID and the DOI.
+  Keep any supplied versioned ID as well.
+  All versions share one DOI, so =math.CA/0611800v2= and =math/0611800= both yield =10.48550/arxiv.math/0611800=.
+  Apply the same subject class rule when extracting an arXiv article ID from a DOI.
+  Retain any publisher DOI separately from the arXiv DOI.
+- OpenAlex :: Store the work ID as an uppercase =W= followed by the supplied digits.
+- Other identifiers :: Preserve the source's spelling and case.
+
+If the identifiers point to different library records, merge those records into the oldest one even if the flash model previously judged them distinct.
+For example, if an incoming result gives the DOI of record A and the OpenAlex ID of record B, treat A and B as the same work.
+If none match and the input has no local paper ID, create a record.
+Add new identifiers, fill blank titles, abstracts and publication dates, and supply authors only when the paper has none.
+Keep the first snapshot from each provider, including its metadata, URL and ordered PDF locations.
+Process each input in one transaction.
+Return one surviving library ID per input in the original order, repeating an ID when several results describe the same paper.
+This step does not call a model.
+
+** Checking for duplicates before screening
+
+A preprint and a published paper may have different identifiers but similar titles.
+Mark each new paper for a duplicate search in the transaction that stores it.
+Mark existing papers when their bibliographic data changes or they gain metadata from a new source.
+Receiving the same information again does not trigger another search.
+
+If a paper's title, ordered authors, publication date, abstract or source-reported version or revision changes, delete the decisions that judged it distinct from other papers and mark it for a search in the same transaction.
+Use the same function to assemble the evidence sent to the flash model and the evidence compared before and after a merge.
+Changes to identifiers, PDF locations, citations or unrelated source metadata do not invalidate decisions.
+Keep any queued comparisons.
+Deleting a decision allows the next duplicate search to consider the pair again, but does not automatically queue it for comparison.
+
+At the end of each search or expansion round, check all marked papers against the library, including one another.
+
+SQLite stores each normalised title in word order and indexes each distinct word against the papers whose titles contain it.
+Update the index in the same transaction that stores a new paper, fills a missing title or merges two records.
+For each paper awaiting a check, SQLite finds identical titles and counts the words shared with other titles.
+Python checks authors and publication years only for partial title matches.
+
+Queue a pair for comparison if either of these conditions holds:
+
+- Both titles contain the same words in the same order after normalisation.
+- The titles share at least two distinct words and at least two thirds of all distinct words across both titles.
+  At least one author must also match, or the publication years must differ by at most one year.
+
+To compare titles and names, apply Unicode compatibility decomposition and case folding, remove combining marks and split the text into alphanumeric words.
+Ignore empty titles.
+Compare each author's name separately, treating =Lovelace, Ada= and =Ada Lovelace= as equivalent.
+The names must have the same number of words and the final word must match exactly.
+An initial may stand for a given name, so =A. Lovelace= matches =Ada Lovelace= but =Alice Lovelace= does not.
+Ignore names consisting entirely of initials, such as =A. B.=.
+
+For each marked paper, save its pairs in SQLite and clear its mark in one transaction.
+Skip pairs already queued or judged distinct.
+Finish these searches before calling the flash model.
+
+Take one pair at a time from the queue.
+The flash model uses titles, authors, dates, abstracts and version information to decide whether the two records describe the same work.
+It returns a binary answer without a justification.
+Merge confirmed duplicates and remember pairs judged distinct across research questions.
+If a request fails or is interrupted, leave the pair in the queue for the next run.
+
+** Merging records
+
+Only identifier matching during ingestion can override a decision that two papers are distinct.
+Reject a direct request to merge such a pair without changing either record.
+
+Keep the first record's internal ID and the higher of the two enrichment levels.
+Use the second record to fill blank fields and supply the author list if it is missing.
+Keep both records' identifiers, source metadata, ordered PDF locations, supplementary artefacts and decisions for each research question.
+If both records have metadata from the same source, keep the first record's complete copy, including its PDF locations.
+The first record also takes precedence for the main PDF, extracted text, duplicate citations and decisions for the same question and stage.
+Redirect citations in both directions and remove any self-citations created by the merge.
+
+Redirect queued comparisons to the surviving paper.
+For example, if the queue contains A–B and B–C, merging B into A changes B–C to A–C, even if the titles of A and C differ.
+Keep a decision that A or B is distinct from C only if the merged record supplies the same evidence as the record used for that decision.
+A retained decision takes precedence over a queued comparison for the same pair.
+Mark the surviving paper for a search if either record was awaiting one, the survivor gained evidence or the merge invalidated a decision.
+
+Transfer the references and remove the second record in one transaction without deleting any stored files.
+After the duplicate check, return the surviving ID for each ID removed during that check.
 
 Revisions and established preprint/publication counterparts can share a paper identity without acquiring every version.
 Related follow-ups, corrections and substantial extensions are not automatically duplicates.
@@ -286,5 +389,5 @@ Do not plan these interfaces yet.
 
 * Implementation details
 
-Define remaining model settings, document acquisition details, identity-matching rules and scheduling.
+Define remaining model settings, document acquisition details and scheduling.
 Provider endpoints and access limits need verification during implementation.

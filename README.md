@@ -106,49 +106,115 @@ Automatic retries do not replay inference requests.
 
 ## Library API
 
-`Library()` uses `platformdirs` to select the per-user data directory containing `library.sqlite3` and `artefacts/<sha256>`.
-On Linux, this is `$XDG_DATA_HOME/researcher`, or the standard XDG default `~/.local/share/researcher` when no valid data directory is set.
-This data-directory fallback does not change configuration-file loading above.
-An explicit `Library(path)` still selects a custom directory for tests or deliberate overrides.
-The CLI does not open the library yet.
+Pass a sequence of search results to `Library.ingest()` without looking them up or inserting them first.
+The library checks normalised identifiers before creating a paper.
+It reuses known records, fills missing bibliographic fields and retains snapshots from new providers.
+To supply more information about a known paper, pass its library ID in `Candidate.paper_id` and call `ingest()` again.
+Use the returned ID because a new identifier can link the paper to an older record.
+Ingestion makes no model calls.
+
+At the end of a discovery cycle, call `await library.reconcile()` before screening.
+The library uses a SQLite index of title words to find possible duplicates of new or changed papers without loading the entire collection into memory.
+It queues the pairs in SQLite before asking the flash model about them one at a time.
+A merge redirects queued comparisons to the surviving paper.
+If a model request fails, the pair stays in the queue for the next run.
+The library reuses decisions that two papers are distinct across briefs until the evidence for either paper changes.
+Filling a missing abstract or author list can prompt another comparison, but a new PDF location alone cannot.
+
+For example, given a configured model client `models`:
 
 ```python
-from researcher.library import ArtefactRole, Library
+from researcher.library import Library
+from researcher.storage import Candidate, Identifier, Storage
+from researcher.tasks import ModelTasks
 
-with Library() as library:
-    paper_id = library.add_paper(title="Example paper")
-    library.record_source(
-        paper_id,
-        provider="arxiv",
-        metadata={"version": "v2"},
-        pdf_locations=["https://arxiv.example/pdf/examplev2"],
-        url="https://arxiv.example/abs/example",
+with Storage() as storage:
+    library = Library(storage, ModelTasks(storage, models))
+    results = [
+        Candidate(identifiers=(Identifier("arxiv", "2301.12345v2"),)),
+        Candidate(identifiers=(Identifier("doi", "10.48550/arXiv.2301.12345"),)),
+    ]
+    ids = library.ingest(results)
+    assert ids[0] == ids[1]
+    redirects = await library.reconcile()
+```
+
+`ingest()` returns a tuple of library IDs in the same order as the results.
+The first result stores `2301.12345v2`, `2301.12345` and the article DOI `10.48550/arxiv.2301.12345`.
+The second result matches that DOI, so the same library ID appears twice.
+All arXiv versions share this DOI. A publisher DOI, if supplied, is stored separately.
+If a result links two records by identifier, ingestion merges them even if the flash model previously judged them distinct.
+Supply only identifiers for the work itself, never the identifiers of papers it cites.
+`reconcile()` maps IDs removed during that pass to their final survivors.
+If the pass is interrupted, completed merges persist but the next call only reports merges made during that call.
+
+### Storage
+
+`Storage()` uses `platformdirs` to select the per-user data directory containing `library.sqlite3` and `artefacts/<sha256>`.
+On Linux, this is `$XDG_DATA_HOME/researcher`, or the standard XDG default `~/.local/share/researcher` when no valid data directory is set.
+This data-directory fallback does not change configuration-file loading above.
+Use `Storage(path)` to select a custom directory for tests or deliberate overrides.
+The CLI does not open the library yet.
+
+Use the ID returned by `ingest()` to attach an artefact to the paper:
+
+```python
+from researcher.library import Library
+from researcher.storage import (
+    ArtefactRole,
+    Candidate,
+    Identifier,
+    SourceSnapshot,
+    Storage,
+)
+from researcher.tasks import ModelTasks
+
+with Storage() as storage:
+    library = Library(storage, ModelTasks(storage, models))
+    result = Candidate(
+        identifiers=(Identifier("arxiv", "2301.12345v2"),),
+        source=SourceSnapshot(
+            provider="arxiv",
+            metadata={"version": "v2"},
+            pdf_locations=("https://arxiv.example/pdf/2301.12345v2",),
+            url="https://arxiv.example/abs/2301.12345v2",
+        ),
     )
-    artefact_id = library.add_artefact_bytes(
+    (paper_id,) = library.ingest([result])
+    artefact_id = storage.add_artefact_bytes(
         paper_id,
         b"Extracted paper text",
         role=ArtefactRole.EXTRACTED_TEXT,
         media_type="text/plain",
     )
-    text = library.artefact_path(artefact_id).read_text(encoding="utf-8")
+    artefact = storage.get_artefact(artefact_id)
+    assert artefact is not None
+    text = artefact.path.read_text(encoding="utf-8")
 ```
 
 The library stores ordered author names, identifiers, paper sources and citation edges, with explicit monotonic enrichment promotion.
 Author names use per-paper rows indexed for name-based lookup, without shared person identities.
 `Paper.authors` remains an ordered tuple in returned values.
-Each `PaperSource` belongs directly to a paper and combines provider metadata, explicit candidate PDF locations, a source record URL and retrieval time.
+`storage.paper_sources(paper_id)` returns a `PaperSource` for each provider, with the paper ID, retrieval time and a `SourceSnapshot`.
+Read the provider name, metadata, URL and ordered PDF locations from `source.snapshot`.
 SQLite stores PDF locations as ordered child rows of the source; provider-specific metadata remains JSON because its contents are not used for SQL filtering.
 Metadata-only sources have no location rows and return an empty location tuple.
-Use `record_source` to write a source and `paper_sources(paper_id)` to read its records.
-Source updates preserve PDF locations when the argument is omitted; an explicit empty list clears them.
+Ingestion keeps the first snapshot from each provider, including its URL and PDF locations.
 Alternative PDF locations remain recorded even when they are not downloaded.
 Compact metadata stays in SQLite; PDFs, extracted text and full OpenReview discussion snapshots use managed artefacts.
 Artefacts belong directly to papers, with at most one main PDF and one extracted-text artefact per paper, plus multiple supplementary artefacts.
 Acquisition selects one usable main PDF and uses other PDF locations only as fallbacks.
-Identical artefact content shares one file through separate paper associations; importing a file does not modify the original.
-Use `library.add_artefact_file()` to import a local file without changing the original.
+`storage.paper_artefacts(paper_id)` returns `ArtefactLink` objects.
+The link records the role, source and URL for that paper, while `link.artefact` describes the file, which several papers can share.
+Use `storage.add_artefact_file()` to import a local file without changing the original.
 The store manages temporary files internally before publishing artefacts under their content hashes.
-The Python dataclasses are query results, while primary and foreign keys are defined in the SQLite schema.
+`storage.find_possible_duplicates(paper_id)` returns a tuple of `DuplicatePair` objects.
+Each pair contains two `PaperSummary` values, with the older library record first.
+
+`storage.merge_papers(first_id, second_id)` combines two records already known to describe the same work.
+Unlike identifier matching during ingestion, this direct call raises `LibraryError` if the records were judged distinct.
+The first ID survives and its records win conflicts, including cached decisions, main documents and source snapshots from the same provider.
+The merge transfers non-conflicting references and removes the second ID in one transaction.
 
 ### Cached decisions
 

@@ -1,6 +1,6 @@
 """Bounded model tasks built from retained library records.
 
-Every task reads its inputs from the library and returns one validated result.
+Every task reads its inputs from storage and returns one validated result.
 None of them writes decisions, so caching and provenance stay with the caller.
 """
 
@@ -12,14 +12,16 @@ import msgspec
 
 from researcher.config import DEFAULT_MAX_INITIAL_QUERIES
 from researcher.errors import UserError
-from researcher.library import (
+from researcher.models import Message, ModelClient, ModelRole
+from researcher.storage import (
+    Artefact,
     ArtefactLink,
     ArtefactRole,
-    Library,
     Paper,
-    PaperSource,
+    Storage,
+    bibliographic_evidence,
 )
-from researcher.models import Message, ModelClient, ModelRole
+from researcher.text import nonblank
 
 SCREENING_PROMPT_VERSION = "1"
 ASSESSMENT_PROMPT_VERSION = "1"
@@ -32,7 +34,6 @@ _PUBLICATION_LABELS = (
     "venue",
     "decision",
 )
-_VERSION_LABELS = ("version", "revision")
 _JSON_MEDIA_TYPE = "application/json"
 _TEXT_MEDIA_TYPE = "text/"
 
@@ -149,7 +150,7 @@ class _AllocationReply(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 
 
 class ModelTasks:
-    """The bounded model tasks over one library and model client.
+    """Build model requests from stored inputs and validate the replies.
 
     Each method makes one completion request from retained inputs, associates
     the reply with the supplied records and validates it. Missing inputs and
@@ -157,8 +158,8 @@ class ModelTasks:
     propagate unchanged.
     """
 
-    def __init__(self, library: Library, models: ModelClient) -> None:
-        self._library = library
+    def __init__(self, storage: Storage, models: ModelClient) -> None:
+        self._storage = storage
         self._models = models
 
     async def plan_search(
@@ -192,8 +193,8 @@ class ModelTasks:
             "duplicate",
             _SAME_WORK_SYSTEM,
             {
-                "first": self._duplicate_record(first),
-                "second": self._duplicate_record(second),
+                "first": self._storage.same_work_evidence(first),
+                "second": self._storage.same_work_evidence(second),
             },
             _SameWorkReply,
         )
@@ -203,13 +204,13 @@ class ModelTasks:
         """Decide whether a paper's basic metadata justifies full assessment."""
         brief = self._brief(question_id)
         paper = self._paper(paper_id)
-        if _nonblank(paper.title) is None:
+        if nonblank(paper.title) is None:
             raise TaskError(f"paper has no title to screen: {paper_id}")
         reply = await self._ask(
             "flash",
             "screening",
             _SCREENING_SYSTEM,
-            {"brief": brief, "paper": _bibliographic(paper)},
+            {"brief": brief, "paper": bibliographic_evidence(paper)},
             _ScreeningReply,
         )
         return reply.passed
@@ -218,7 +219,7 @@ class ModelTasks:
         """Decide whether a paper should surface, with its explanation."""
         brief = self._brief(question_id)
         paper = self._paper(paper_id)
-        links = self._library.paper_artefacts(paper_id)
+        links = self._storage.paper_artefacts(paper_id)
         text = _extracted_text(links, paper_id)
         reply = await self._ask(
             "evaluator",
@@ -226,9 +227,9 @@ class ModelTasks:
             _ASSESSMENT_SYSTEM,
             {
                 "brief": brief,
-                "paper": _bibliographic(paper),
-                "publication_evidence": _metadata_evidence(
-                    self._library.paper_sources(paper_id), _PUBLICATION_LABELS
+                "paper": bibliographic_evidence(paper),
+                "publication_evidence": self._storage.metadata_evidence(
+                    paper_id, _PUBLICATION_LABELS
                 ),
                 "text": text,
                 "supplementary": _supplementary(links),
@@ -250,15 +251,15 @@ class ModelTasks:
         papers = []
         for paper_id in ids:
             paper = self._paper(paper_id)
-            assessment = self._library.get_assessment(question_id, paper_id)
+            assessment = self._storage.get_assessment(question_id, paper_id)
             if (
                 assessment is None
                 or not assessment.surface
-                or _nonblank(assessment.explanation) is None
+                or nonblank(assessment.explanation) is None
             ):
                 raise TaskError(f"paper is not approved for the question: {paper_id}")
             papers.append(
-                {**_bibliographic(paper), "explanation": assessment.explanation}
+                {**bibliographic_evidence(paper), "explanation": assessment.explanation}
             )
         reply = await self._ask(
             "evaluator",
@@ -270,25 +271,16 @@ class ModelTasks:
         return _validated_weights(reply.weights, len(ids))
 
     def _paper(self, paper_id: str) -> Paper:
-        paper = self._library.get_paper(paper_id)
+        paper = self._storage.get_paper(paper_id)
         if paper is None:
             raise TaskError(f"paper not found: {paper_id}")
         return paper
 
     def _brief(self, question_id: str) -> str:
-        text = self._library.question_text(question_id)
+        text = self._storage.question_text(question_id)
         if text is None:
             raise TaskError(f"question not found: {question_id}")
         return text
-
-    def _duplicate_record(self, paper: Paper) -> dict[str, Any]:
-        record = _bibliographic(paper)
-        versions = _metadata_evidence(
-            self._library.paper_sources(paper.paper_id), _VERSION_LABELS
-        )
-        if versions:
-            record["versions"] = versions
-        return record
 
     async def _ask(
         self,
@@ -312,43 +304,11 @@ class ModelTasks:
             ) from None
 
 
-def _bibliographic(paper: Paper) -> dict[str, Any]:
-    """Return the shared metadata block of a paper, omitting absent fields."""
-    record: dict[str, Any] = {}
-    title = _nonblank(paper.title)
-    if title is not None:
-        record["title"] = title
-    if paper.authors:
-        record["authors"] = list(paper.authors)
-    published = _nonblank(paper.published)
-    if published is not None:
-        record["published"] = published
-    abstract = _nonblank(paper.abstract)
-    if abstract is not None:
-        record["abstract"] = abstract
-    return record
-
-
-def _metadata_evidence(
-    sources: Sequence[PaperSource], labels: Sequence[str]
-) -> list[dict[str, str]]:
-    """Collect allowed string labels from provider metadata, with provenance."""
-    evidence: list[dict[str, str]] = []
-    for source in sources:
-        for label in labels:
-            value = source.metadata.get(label)
-            if isinstance(value, str) and value.strip():
-                evidence.append(
-                    {"provider": source.provider, "label": label, "value": value}
-                )
-    return evidence
-
-
 def _extracted_text(links: Sequence[ArtefactLink], paper_id: str) -> str:
     """Read the paper's retained extracted text, which assessment requires."""
     for link in links:
         if link.role is ArtefactRole.EXTRACTED_TEXT:
-            text = _text_artefact(link)
+            text = _text_artefact(link.artefact)
             if not text.strip():
                 raise TaskError(f"retained extracted text is blank: {paper_id}")
             return text
@@ -359,31 +319,32 @@ def _supplementary(links: Sequence[ArtefactLink]) -> list[dict[str, Any]]:
     """Read retained text and JSON supplements, tagged with their provenance."""
     supplements: list[dict[str, Any]] = []
     for link in links:
-        if link.role is ArtefactRole.SUPPLEMENTARY and _is_textual(link.media_type):
+        artefact = link.artefact
+        if link.role is ArtefactRole.SUPPLEMENTARY and _is_textual(artefact.media_type):
             supplements.append(
                 {
                     "source": link.source,
-                    "media_type": link.media_type,
-                    "text": _text_artefact(link),
+                    "media_type": artefact.media_type,
+                    "text": _text_artefact(artefact),
                 }
             )
     return supplements
 
 
-def _text_artefact(link: ArtefactLink) -> str:
+def _text_artefact(artefact: Artefact) -> str:
     """Read one retained artefact as UTF-8 text."""
     try:
-        data = link.path.read_bytes()
+        data = artefact.path.read_bytes()
     except OSError as exc:
         raise TaskError(
-            f"retained artefact {link.artefact_id} cannot be read: "
+            f"retained artefact {artefact.artefact_id} cannot be read: "
             f"{exc.strerror or exc}"
         ) from None
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError:
         raise TaskError(
-            f"retained artefact {link.artefact_id} is not valid UTF-8"
+            f"retained artefact {artefact.artefact_id} is not valid UTF-8"
         ) from None
 
 
@@ -394,8 +355,8 @@ def _is_textual(media_type: str) -> bool:
 
 def _validated_assessment(reply: AssessmentResult) -> AssessmentResult:
     """Require both descriptive fields on approval and neither on rejection."""
-    explanation = _nonblank(reply.explanation)
-    filename = _nonblank(reply.pdf_filename)
+    explanation = nonblank(reply.explanation)
+    filename = nonblank(reply.pdf_filename)
     if reply.surface:
         if explanation is None:
             raise TaskError(
@@ -443,7 +404,3 @@ def _validated_weights(weights: Sequence[int], count: int) -> tuple[int, ...]:
     if sum(weights) <= 0:
         raise TaskError("attention allocation reply weights must total more than zero")
     return tuple(weights)
-
-
-def _nonblank(value: str | None) -> str | None:
-    return value if value is not None and value.strip() else None

@@ -1,11 +1,12 @@
 import asyncio
 import json
-from collections.abc import Awaitable, Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+from storage_helpers import add_paper
 
 from researcher.config import (
     DEFAULT_MAX_INITIAL_QUERIES,
@@ -14,9 +15,9 @@ from researcher.config import (
     Settings,
 )
 from researcher.http import HTTPClient
-from researcher.library import ArtefactRole, Library
 from researcher.models import ModelClient, ModelError
 from researcher.question import Question
+from researcher.storage import ArtefactRole, Candidate, SourceSnapshot, Storage
 from researcher.tasks import (
     ASSESSMENT_PROMPT_VERSION,
     SCREENING_PROMPT_VERSION,
@@ -37,12 +38,6 @@ EXPLANATION = "Directly measures held-out accuracy for sparse routing at scale."
 @pytest.fixture(autouse=True)
 def api_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("RELAY_KEY", "relay-key")
-
-
-@pytest.fixture
-def library(tmp_path: Path) -> Iterator[Library]:
-    with Library(tmp_path / "library") as library:
-        yield library
 
 
 class Recorder:
@@ -86,14 +81,14 @@ def _settings() -> Settings:
 
 
 def run(
-    library: Library,
+    storage: Storage,
     handler: _HANDLER,
     action: Callable[[ModelTasks], Awaitable[Any]],
 ) -> Any:
     async def main() -> Any:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as session:
             models = ModelClient(HTTPClient(session, total_timeout=30.0), _settings())
-            return await action(ModelTasks(library, models))
+            return await action(ModelTasks(storage, models))
 
     return asyncio.run(main())
 
@@ -113,18 +108,18 @@ def request_system(request: httpx.Request) -> str:
     return turn["content"]
 
 
-def record_question(library: Library, question_id: str = "q1") -> str:
-    library.record_question(Question(question_id, BRIEF, Path("question.md")))
+def record_question(storage: Storage, question_id: str = "q1") -> str:
+    storage.record_question(Question(question_id, BRIEF, Path("question.md")))
     return question_id
 
 
-def record_brief(library: Library, text: str, question_id: str = "q1") -> str:
-    library.record_question(Question(question_id, text, Path("question.md")))
+def record_brief(storage: Storage, text: str, question_id: str = "q1") -> str:
+    storage.record_question(Question(question_id, text, Path("question.md")))
     return question_id
 
 
 def add_text_paper(
-    library: Library,
+    storage: Storage,
     *,
     title: str = "Sparse routing at scale",
     abstract: str = "A study of sparse routing accuracy.",
@@ -132,10 +127,10 @@ def add_text_paper(
     published: str = "2023-05-01",
     text: bytes = TEXT.encode(),
 ) -> str:
-    paper_id = library.add_paper(
-        title=title, abstract=abstract, authors=authors, published=published
+    paper_id = add_paper(
+        storage, title=title, abstract=abstract, authors=authors, published=published
     )
-    library.add_artefact_bytes(
+    storage.add_artefact_bytes(
         paper_id,
         text,
         role=ArtefactRole.EXTRACTED_TEXT,
@@ -146,14 +141,14 @@ def add_text_paper(
 
 
 def add_approved_paper(
-    library: Library,
+    storage: Storage,
     question_id: str,
     title: str,
     *,
     explanation: str = EXPLANATION,
 ) -> str:
-    paper_id = add_text_paper(library, title=title)
-    library.record_assessment(
+    paper_id = add_text_paper(storage, title=title)
+    storage.record_assessment(
         question_id,
         paper_id,
         True,
@@ -171,33 +166,34 @@ def test_prompt_versions_are_nonblank_strings() -> None:
         assert version.strip()
 
 
-def test_same_work_sends_retained_metadata_and_versions(library: Library) -> None:
-    first = library.add_paper(
+def test_same_work_sends_retained_metadata_and_versions(storage: Storage) -> None:
+    first = add_paper(
+        storage,
         title="Attention Is All You Need",
         abstract="A transformer architecture.",
         authors=("Ashish Vaswani", "Noam Shazeer"),
         published="2017-06-12",
+        source=SourceSnapshot("arxiv", {"id": "1706.03762", "version": "v5"}),
     )
-    second = library.add_paper(
+    second = add_paper(
+        storage,
         title="Attention Is All You Need",
         abstract="The transformer, camera ready.",
         authors=("A. Vaswani",),
         published="2017-06-12",
-    )
-    library.record_source(first, "arxiv", {"id": "1706.03762", "version": "v5"})
-    library.record_source(
-        second,
-        "openreview",
-        {
-            "forum": "forum-1",
-            "revision": "v3",
-            "decision": "Accept (poster)",
-            "venue": "Synthetic Conference 2024",
-        },
+        source=SourceSnapshot(
+            "openreview",
+            {
+                "forum": "forum-1",
+                "revision": "v3",
+                "decision": "Accept (poster)",
+                "venue": "Synthetic Conference 2024",
+            },
+        ),
     )
     recorder = Recorder('{"same_work": true}')
 
-    assert run(library, recorder, lambda tasks: tasks.same_work(first, second)) is True
+    assert run(storage, recorder, lambda tasks: tasks.same_work(first, second)) is True
 
     [request] = recorder.requests
     body = json.loads(request.content)
@@ -222,12 +218,74 @@ def test_same_work_sends_retained_metadata_and_versions(library: Library) -> Non
     assert "do not search" in system
 
 
-def test_same_work_requires_both_papers(library: Library) -> None:
-    paper_id = library.add_paper(title="Known paper")
+def test_same_work_payload_orders_sources_and_omits_blank_labels(
+    storage: Storage,
+) -> None:
+    first = add_paper(
+        storage,
+        authors=["Ada Lovelace"],
+        source=SourceSnapshot(
+            "openreview",
+            {
+                "version": "v2",
+                "revision": "r1",
+                "venue": "Synthetic Conference",
+                "decision": "Accept (poster)",
+            },
+            pdf_locations=["https://openreview.example/1.pdf"],
+        ),
+    )
+    storage.retain_candidate(
+        Candidate(
+            paper_id=first,
+            source=SourceSnapshot(
+                "arxiv",
+                {"version": " ", "revision": 2},
+                pdf_locations=["https://arxiv.example/1.pdf"],
+            ),
+        )
+    )
+    storage.retain_candidate(
+        Candidate(
+            paper_id=first,
+            source=SourceSnapshot(
+                "openalex",
+                {"version": "v903", "revision": "", "venue": None},
+                pdf_locations=["https://openalex.example/1.pdf"],
+            ),
+        )
+    )
+    second = add_paper(
+        storage,
+        source=SourceSnapshot("arxiv", {"version": "  ", "revision": None}),
+    )
+    recorder = Recorder('{"same_work": false}')
+
+    assert run(storage, recorder, lambda tasks: tasks.same_work(first, second)) is False
+
+    [request] = recorder.requests
+    payload = request_payload(request)
+    assert payload == {
+        "first": {
+            "authors": ["Ada Lovelace"],
+            "versions": [
+                {"provider": "openalex", "label": "version", "value": "v903"},
+                {"provider": "openreview", "label": "version", "value": "v2"},
+                {"provider": "openreview", "label": "revision", "value": "r1"},
+            ],
+        },
+        "second": {},
+    }
+    assert "Synthetic Conference" not in json.dumps(payload)
+    assert "Accept (poster)" not in json.dumps(payload)
+
+
+def test_same_work_requires_both_papers(storage: Storage) -> None:
+    paper_id = add_paper(storage, title="Known paper")
     recorder = Recorder('{"same_work": false}')
 
     with pytest.raises(TaskError, match="paper not found: missing"):
-        run(library, recorder, lambda tasks: tasks.same_work(paper_id, "missing"))
+        run(storage, recorder, lambda tasks: tasks.same_work(paper_id, "missing"))
 
     assert recorder.requests == []
 
@@ -243,13 +301,13 @@ def test_same_work_requires_both_papers(library: Library) -> None:
         "[]",
     ],
 )
-def test_same_work_rejects_unusable_replies(library: Library, reply: str) -> None:
-    first = library.add_paper(title="First paper")
-    second = library.add_paper(title="First paper")
+def test_same_work_rejects_unusable_replies(storage: Storage, reply: str) -> None:
+    first = add_paper(storage, title="First paper")
+    second = add_paper(storage, title="First paper")
     recorder = Recorder(reply)
 
     with pytest.raises(TaskError) as caught:
-        run(library, recorder, lambda tasks: tasks.same_work(first, second))
+        run(storage, recorder, lambda tasks: tasks.same_work(first, second))
 
     message = str(caught.value)
     assert "did not match the required JSON object" in message
@@ -259,31 +317,31 @@ def test_same_work_rejects_unusable_replies(library: Library, reply: str) -> Non
     assert len(recorder.requests) == 1
 
 
-def test_screening_sends_brief_and_basic_metadata_only(library: Library) -> None:
-    question_id = record_question(library)
-    paper_id = library.add_paper(
+def test_screening_sends_brief_and_basic_metadata_only(storage: Storage) -> None:
+    question_id = record_question(storage)
+    paper_id = add_paper(
+        storage,
         title="Sparse routing at scale",
         abstract="A study of sparse routing accuracy.",
         authors=("Ada Lovelace",),
         published="2023-05-01",
+        source=SourceSnapshot(
+            "openreview",
+            {"decision": "Accept (poster)", "venue": "Synthetic Conference 2024"},
+        ),
     )
-    library.record_source(
-        paper_id,
-        "openreview",
-        {"decision": "Accept (poster)", "venue": "Synthetic Conference 2024"},
-    )
-    library.add_artefact_bytes(
+    storage.add_artefact_bytes(
         paper_id,
         TEXT.encode(),
         role=ArtefactRole.EXTRACTED_TEXT,
         media_type="text/plain",
     )
-    library.add_artefact_bytes(
+    storage.add_artefact_bytes(
         paper_id, b"%PDF-1.7 PDF-SENTINEL", role=ArtefactRole.PDF
     )
     recorder = Recorder('{"passed": true}')
 
-    assert run(library, recorder, lambda tasks: tasks.screen(question_id, paper_id))
+    assert run(storage, recorder, lambda tasks: tasks.screen(question_id, paper_id))
 
     [request] = recorder.requests
     assert json.loads(request.content)["model"] == "flash-model"
@@ -302,25 +360,25 @@ def test_screening_sends_brief_and_basic_metadata_only(library: Library) -> None
     assert "Accept (poster)" not in body
 
 
-def test_screening_allows_an_absent_abstract(library: Library) -> None:
-    question_id = record_question(library)
-    paper_id = library.add_paper(title="Citation-only record")
+def test_screening_allows_an_absent_abstract(storage: Storage) -> None:
+    question_id = record_question(storage)
+    paper_id = add_paper(storage, title="Citation-only record")
     recorder = Recorder('{"passed": false}')
 
-    assert not run(library, recorder, lambda tasks: tasks.screen(question_id, paper_id))
+    assert not run(storage, recorder, lambda tasks: tasks.screen(question_id, paper_id))
 
     payload = request_payload(recorder.requests[0])
     assert payload["paper"] == {"title": "Citation-only record"}
 
 
-def test_screening_requires_a_nonblank_title(library: Library) -> None:
-    question_id = record_question(library)
-    blank = library.add_paper(title="   ", abstract="No usable title.")
-    absent = library.add_paper(abstract="No title at all.")
+def test_screening_requires_a_nonblank_title(storage: Storage) -> None:
+    question_id = record_question(storage)
+    blank = add_paper(storage, title="   ", abstract="No usable title.")
+    absent = add_paper(storage, abstract="No title at all.")
     recorder = Recorder('{"passed": true}', '{"passed": true}')
 
     def screen(paper_id: str) -> bool:
-        return run(library, recorder, lambda tasks: tasks.screen(question_id, paper_id))
+        return run(storage, recorder, lambda tasks: tasks.screen(question_id, paper_id))
 
     for paper_id in (blank, absent):
         with pytest.raises(TaskError, match="no title to screen"):
@@ -329,12 +387,12 @@ def test_screening_requires_a_nonblank_title(library: Library) -> None:
     assert recorder.requests == []
 
 
-def test_screening_requires_the_brief(library: Library) -> None:
-    paper_id = library.add_paper(title="Known paper")
+def test_screening_requires_the_brief(storage: Storage) -> None:
+    paper_id = add_paper(storage, title="Known paper")
     recorder = Recorder('{"passed": true}')
 
     with pytest.raises(TaskError, match="question not found: missing"):
-        run(library, recorder, lambda tasks: tasks.screen("missing", paper_id))
+        run(storage, recorder, lambda tasks: tasks.screen("missing", paper_id))
 
     assert recorder.requests == []
 
@@ -343,63 +401,71 @@ def test_screening_requires_the_brief(library: Library) -> None:
     "reply",
     ['{"passed": 0}', '{"passed": true, "reason": "relevant"}', '{"passed": true} ok'],
 )
-def test_screening_rejects_unusable_replies(library: Library, reply: str) -> None:
-    question_id = record_question(library)
-    paper_id = library.add_paper(title="Known paper")
+def test_screening_rejects_unusable_replies(storage: Storage, reply: str) -> None:
+    question_id = record_question(storage)
+    paper_id = add_paper(storage, title="Known paper")
     recorder = Recorder(reply)
 
     with pytest.raises(TaskError, match="did not match the required JSON object"):
-        run(library, recorder, lambda tasks: tasks.screen(question_id, paper_id))
+        run(storage, recorder, lambda tasks: tasks.screen(question_id, paper_id))
 
     assert len(recorder.requests) == 1
 
 
-def test_assessment_sends_retained_evidence_and_supplements(library: Library) -> None:
-    question_id = record_question(library)
-    paper_id = add_text_paper(library)
-    library.record_source(
-        paper_id,
-        "openreview",
-        {
-            "forum": "forum-1",
-            "submission_number": 17,
-            "publication_status": "Published",
-            "peer_review_status": "Peer reviewed",
-            "venue": "Synthetic Conference 2024",
-            "decision": "Accept (poster)",
-            "reviews": [{"rating": 8}],
-        },
+def test_assessment_sends_retained_evidence_and_supplements(storage: Storage) -> None:
+    question_id = record_question(storage)
+    paper_id = add_text_paper(storage)
+    storage.retain_candidate(
+        Candidate(
+            paper_id=paper_id,
+            source=SourceSnapshot(
+                "openreview",
+                {
+                    "forum": "forum-1",
+                    "submission_number": 17,
+                    "publication_status": "Published",
+                    "peer_review_status": "Peer reviewed",
+                    "venue": "Synthetic Conference 2024",
+                    "decision": "Accept (poster)",
+                    "reviews": [{"rating": 8}],
+                },
+            ),
+        )
     )
-    library.record_source(
-        paper_id,
-        "openalex",
-        {
-            "id": "W000000001",
-            "venue": {"display_name": "Raw venue object"},
-            "publication_status": "  ",
-        },
+    storage.retain_candidate(
+        Candidate(
+            paper_id=paper_id,
+            source=SourceSnapshot(
+                "openalex",
+                {
+                    "id": "W000000001",
+                    "venue": {"display_name": "Raw venue object"},
+                    "publication_status": "  ",
+                },
+            ),
+        )
     )
-    library.add_artefact_bytes(
+    storage.add_artefact_bytes(
         paper_id,
         json.dumps({"notes": [{"review": "SUPPLEMENT-SENTINEL"}]}).encode(),
         role=ArtefactRole.SUPPLEMENTARY,
         media_type="application/json",
         source="openreview",
     )
-    library.add_artefact_bytes(
+    storage.add_artefact_bytes(
         paper_id,
         b"meta-review text",
         role=ArtefactRole.SUPPLEMENTARY,
         media_type="text/plain; charset=utf-8",
         source="openreview",
     )
-    library.add_artefact_bytes(
+    storage.add_artefact_bytes(
         paper_id,
         b"%PDF-1.7 PDF-SENTINEL",
         role=ArtefactRole.PDF,
         media_type="application/pdf",
     )
-    library.add_artefact_bytes(
+    storage.add_artefact_bytes(
         paper_id,
         b"\x00BINARY-SENTINEL",
         role=ArtefactRole.SUPPLEMENTARY,
@@ -410,7 +476,7 @@ def test_assessment_sends_retained_evidence_and_supplements(library: Library) ->
         ' "pdf_filename": "Sparse routing at scale.pdf"}'
     )
 
-    result = run(library, recorder, lambda tasks: tasks.assess(question_id, paper_id))
+    result = run(storage, recorder, lambda tasks: tasks.assess(question_id, paper_id))
 
     assert result == AssessmentResult(
         surface=True,
@@ -465,47 +531,47 @@ def test_assessment_sends_retained_evidence_and_supplements(library: Library) ->
     assert "W000000001" not in body
     assert "research criteria" in request_system(request)
     # The task layer returns results without recording decisions.
-    assert library.get_assessment(question_id, paper_id) is None
-    assert library.decision_counts(paper_id).assessed == 0
+    assert storage.get_assessment(question_id, paper_id) is None
+    assert storage.decision_counts(paper_id).assessed == 0
 
 
-def test_assessment_requires_retained_extracted_text(library: Library) -> None:
-    question_id = record_question(library)
-    paper_id = library.add_paper(title="Metadata only")
+def test_assessment_requires_retained_extracted_text(storage: Storage) -> None:
+    question_id = record_question(storage)
+    paper_id = add_paper(storage, title="Metadata only")
     recorder = Recorder('{"surface": false}')
 
     with pytest.raises(TaskError, match="no retained extracted text"):
-        run(library, recorder, lambda tasks: tasks.assess(question_id, paper_id))
+        run(storage, recorder, lambda tasks: tasks.assess(question_id, paper_id))
 
     assert recorder.requests == []
 
 
-def test_assessment_requires_nonblank_extracted_text(library: Library) -> None:
-    question_id = record_question(library)
-    paper_id = add_text_paper(library, text=b" \n\t ")
+def test_assessment_requires_nonblank_extracted_text(storage: Storage) -> None:
+    question_id = record_question(storage)
+    paper_id = add_text_paper(storage, text=b" \n\t ")
     recorder = Recorder('{"surface": false}')
 
     with pytest.raises(TaskError, match="extracted text is blank"):
-        run(library, recorder, lambda tasks: tasks.assess(question_id, paper_id))
+        run(storage, recorder, lambda tasks: tasks.assess(question_id, paper_id))
 
     assert recorder.requests == []
 
 
-def test_assessment_rejects_unreadable_extracted_text(library: Library) -> None:
-    question_id = record_question(library)
-    paper_id = add_text_paper(library, text=b"\xff\xfe not UTF-8")
+def test_assessment_rejects_unreadable_extracted_text(storage: Storage) -> None:
+    question_id = record_question(storage)
+    paper_id = add_text_paper(storage, text=b"\xff\xfe not UTF-8")
     recorder = Recorder('{"surface": false}')
 
     with pytest.raises(TaskError, match="not valid UTF-8"):
-        run(library, recorder, lambda tasks: tasks.assess(question_id, paper_id))
+        run(storage, recorder, lambda tasks: tasks.assess(question_id, paper_id))
 
     assert recorder.requests == []
 
 
-def test_assessment_rejects_an_unreadable_supplement(library: Library) -> None:
-    question_id = record_question(library)
-    paper_id = add_text_paper(library)
-    library.add_artefact_bytes(
+def test_assessment_rejects_an_unreadable_supplement(storage: Storage) -> None:
+    question_id = record_question(storage)
+    paper_id = add_text_paper(storage)
+    storage.add_artefact_bytes(
         paper_id,
         b"\xff\xfe corrupt supplement",
         role=ArtefactRole.SUPPLEMENTARY,
@@ -515,7 +581,7 @@ def test_assessment_rejects_an_unreadable_supplement(library: Library) -> None:
     recorder = Recorder('{"surface": false}')
 
     with pytest.raises(TaskError, match="not valid UTF-8"):
-        run(library, recorder, lambda tasks: tasks.assess(question_id, paper_id))
+        run(storage, recorder, lambda tasks: tasks.assess(question_id, paper_id))
 
     assert recorder.requests == []
 
@@ -532,16 +598,16 @@ def test_assessment_rejects_an_unreadable_supplement(library: Library) -> None:
         " trailing",
     ],
 )
-def test_assessment_rejects_unusable_replies(library: Library, reply: str) -> None:
-    question_id = record_question(library)
-    paper_id = add_text_paper(library)
+def test_assessment_rejects_unusable_replies(storage: Storage, reply: str) -> None:
+    question_id = record_question(storage)
+    paper_id = add_text_paper(storage)
     recorder = Recorder(reply)
 
     with pytest.raises(TaskError):
-        run(library, recorder, lambda tasks: tasks.assess(question_id, paper_id))
+        run(storage, recorder, lambda tasks: tasks.assess(question_id, paper_id))
 
     assert len(recorder.requests) == 1
-    assert library.get_assessment(question_id, paper_id) is None
+    assert storage.get_assessment(question_id, paper_id) is None
 
 
 @pytest.mark.parametrize(
@@ -552,14 +618,14 @@ def test_assessment_rejects_unusable_replies(library: Library, reply: str) -> No
     ],
 )
 def test_assessment_rejects_content_on_a_rejection(
-    library: Library, reply: str
+    storage: Storage, reply: str
 ) -> None:
-    question_id = record_question(library)
-    paper_id = add_text_paper(library)
+    question_id = record_question(storage)
+    paper_id = add_text_paper(storage)
     recorder = Recorder(reply)
 
     with pytest.raises(TaskError, match="rejected the paper but carried"):
-        run(library, recorder, lambda tasks: tasks.assess(question_id, paper_id))
+        run(storage, recorder, lambda tasks: tasks.assess(question_id, paper_id))
 
     assert len(recorder.requests) == 1
 
@@ -573,75 +639,75 @@ def test_assessment_rejects_content_on_a_rejection(
     ],
 )
 def test_assessment_requires_a_filename_on_approval(
-    library: Library, reply: str
+    storage: Storage, reply: str
 ) -> None:
-    question_id = record_question(library)
-    paper_id = add_text_paper(library)
+    question_id = record_question(storage)
+    paper_id = add_text_paper(storage)
     recorder = Recorder(reply)
 
     with pytest.raises(TaskError, match="without a PDF filename"):
-        run(library, recorder, lambda tasks: tasks.assess(question_id, paper_id))
+        run(storage, recorder, lambda tasks: tasks.assess(question_id, paper_id))
 
-    assert library.get_assessment(question_id, paper_id) is None
+    assert storage.get_assessment(question_id, paper_id) is None
 
 
 @pytest.mark.parametrize("reply", ['{"surface": false}', '\n  {"surface": false}\n'])
-def test_assessment_returns_a_rejection(library: Library, reply: str) -> None:
-    question_id = record_question(library)
-    paper_id = add_text_paper(library)
+def test_assessment_returns_a_rejection(storage: Storage, reply: str) -> None:
+    question_id = record_question(storage)
+    paper_id = add_text_paper(storage)
     recorder = Recorder(reply)
 
-    result = run(library, recorder, lambda tasks: tasks.assess(question_id, paper_id))
+    result = run(storage, recorder, lambda tasks: tasks.assess(question_id, paper_id))
 
     assert result == AssessmentResult(surface=False)
 
 
-def test_assessment_requires_the_brief(library: Library) -> None:
-    paper_id = add_text_paper(library)
+def test_assessment_requires_the_brief(storage: Storage) -> None:
+    paper_id = add_text_paper(storage)
     recorder = Recorder('{"surface": false}')
 
     with pytest.raises(TaskError, match="question not found: missing"):
-        run(library, recorder, lambda tasks: tasks.assess("missing", paper_id))
+        run(storage, recorder, lambda tasks: tasks.assess("missing", paper_id))
 
     assert recorder.requests == []
 
 
-def test_model_errors_propagate_unchanged(library: Library) -> None:
-    question_id = record_question(library)
-    paper_id = add_text_paper(library)
+def test_model_errors_propagate_unchanged(storage: Storage) -> None:
+    question_id = record_question(storage)
+    paper_id = add_text_paper(storage)
     recorder = Recorder(httpx.Response(500, text="server error"))
 
     with pytest.raises(ModelError) as caught:
-        run(library, recorder, lambda tasks: tasks.assess(question_id, paper_id))
+        run(storage, recorder, lambda tasks: tasks.assess(question_id, paper_id))
 
     assert not isinstance(caught.value, TaskError)
     assert len(recorder.requests) == 1
-    assert library.get_assessment(question_id, paper_id) is None
+    assert storage.get_assessment(question_id, paper_id) is None
 
 
-def test_cancellation_propagates(library: Library) -> None:
-    question_id = record_question(library)
-    paper_id = add_text_paper(library)
+def test_cancellation_propagates(storage: Storage) -> None:
+    question_id = record_question(storage)
+    paper_id = add_text_paper(storage)
 
     def handler(request: httpx.Request) -> httpx.Response:
         raise asyncio.CancelledError
 
     with pytest.raises(asyncio.CancelledError):
-        run(library, handler, lambda tasks: tasks.assess(question_id, paper_id))
+        run(storage, handler, lambda tasks: tasks.assess(question_id, paper_id))
 
-    assert library.get_assessment(question_id, paper_id) is None
+    assert storage.get_assessment(question_id, paper_id) is None
 
 
-def test_allocation_uses_approvals_in_caller_order(library: Library) -> None:
-    question_id = record_question(library)
-    first = add_approved_paper(library, question_id, "First approved paper")
+def test_allocation_uses_approvals_in_caller_order(storage: Storage) -> None:
+    question_id = record_question(storage)
+    first = add_approved_paper(storage, question_id, "First approved paper")
     second = add_approved_paper(
-        library, question_id, "Second approved paper", explanation="Weaker match."
+        storage, question_id, "Second approved paper", explanation="Weaker match."
     )
     recorder = Recorder('{"weights": [7, 2]}')
 
     weights = run(
-        library,
+        storage,
         recorder,
         lambda tasks: tasks.allocate_attention(question_id, [second, first]),
     )
@@ -664,35 +730,35 @@ def test_allocation_uses_approvals_in_caller_order(library: Library) -> None:
 
 
 def test_allocation_accepts_an_empty_shortlist_without_a_stored_brief(
-    library: Library,
+    storage: Storage,
 ) -> None:
     question_id = "missing"
     recorder = Recorder()
 
     assert (
-        run(library, recorder, lambda tasks: tasks.allocate_attention(question_id, []))
+        run(storage, recorder, lambda tasks: tasks.allocate_attention(question_id, []))
         == ()
     )
     assert recorder.requests == []
 
 
-def test_allocation_requires_approved_papers(library: Library) -> None:
-    question_id = record_question(library)
-    approved = add_approved_paper(library, question_id, "Approved paper")
-    rejected = add_text_paper(library, title="Rejected paper")
-    library.record_assessment(
+def test_allocation_requires_approved_papers(storage: Storage) -> None:
+    question_id = record_question(storage)
+    approved = add_approved_paper(storage, question_id, "Approved paper")
+    rejected = add_text_paper(storage, title="Rejected paper")
+    storage.record_assessment(
         question_id,
         rejected,
         False,
         model_id="eval-model",
         prompt_version=ASSESSMENT_PROMPT_VERSION,
     )
-    unassessed = add_text_paper(library, title="Unassessed paper")
+    unassessed = add_text_paper(storage, title="Unassessed paper")
     recorder = Recorder('{"weights": [1, 1]}', '{"weights": [1, 1]}')
 
     def allocate(paper_id: str) -> tuple[int, ...]:
         return run(
-            library,
+            storage,
             recorder,
             lambda tasks: tasks.allocate_attention(question_id, [approved, paper_id]),
         )
@@ -707,14 +773,14 @@ def test_allocation_requires_approved_papers(library: Library) -> None:
     assert recorder.requests == []
 
 
-def test_allocation_rejects_repeated_paper_ids(library: Library) -> None:
-    question_id = record_question(library)
-    paper_id = add_approved_paper(library, question_id, "Approved paper")
+def test_allocation_rejects_repeated_paper_ids(storage: Storage) -> None:
+    question_id = record_question(storage)
+    paper_id = add_approved_paper(storage, question_id, "Approved paper")
     recorder = Recorder('{"weights": [1, 1]}')
 
     with pytest.raises(TaskError, match="repeated paper ID"):
         run(
-            library,
+            storage,
             recorder,
             lambda tasks: tasks.allocate_attention(question_id, [paper_id, paper_id]),
         )
@@ -734,18 +800,18 @@ def test_allocation_rejects_repeated_paper_ids(library: Library) -> None:
     ],
 )
 def test_allocation_rejects_unusable_weights(
-    library: Library, reply: str, detail: str
+    storage: Storage, reply: str, detail: str
 ) -> None:
-    question_id = record_question(library)
+    question_id = record_question(storage)
     paper_ids = [
-        add_approved_paper(library, question_id, "First approved paper"),
-        add_approved_paper(library, question_id, "Second approved paper"),
+        add_approved_paper(storage, question_id, "First approved paper"),
+        add_approved_paper(storage, question_id, "Second approved paper"),
     ]
     recorder = Recorder(reply)
 
     with pytest.raises(TaskError, match=detail):
         run(
-            library,
+            storage,
             recorder,
             lambda tasks: tasks.allocate_attention(question_id, paper_ids),
         )
@@ -764,7 +830,7 @@ def plan_reply(queries: Sequence[str], seeds: Sequence[str] = ()) -> str:
 
 
 def test_plan_search_sends_full_brief_unchanged_including_fences(
-    library: Library,
+    storage: Storage,
 ) -> None:
     brief = (
         "# Question\n\n"
@@ -780,13 +846,13 @@ def test_plan_search_sends_full_brief_unchanged_including_fences(
         "- DOI: 10.1000/xyz\n"
         "- Attention Is All You Need\n"
     )
-    question_id = record_brief(library, brief)
+    question_id = record_brief(storage, brief)
     queries = ["sparse routing accuracy", "mixture of experts", *numbered_queries(8)]
     recorder = Recorder(
         plan_reply(queries, ["DOI: 10.1000/xyz", "Attention Is All You Need"])
     )
 
-    result = run(library, recorder, lambda tasks: tasks.plan_search(question_id))
+    result = run(storage, recorder, lambda tasks: tasks.plan_search(question_id))
 
     assert result == SearchPlan(
         queries=tuple(queries),
@@ -819,11 +885,11 @@ def test_plan_search_sends_full_brief_unchanged_including_fences(
     assert "one to six" not in system
 
 
-def test_plan_search_prompt_describes_seed_intent(library: Library) -> None:
-    question_id = record_question(library)
+def test_plan_search_prompt_describes_seed_intent(storage: Storage) -> None:
+    question_id = record_question(storage)
     recorder = Recorder(plan_reply(numbered_queries(1)))
 
-    run(library, recorder, lambda tasks: tasks.plan_search(question_id))
+    run(storage, recorder, lambda tasks: tasks.plan_search(question_id))
 
     system = request_system(recorder.requests[0]).lower()
     assert "starting papers" in system
@@ -842,12 +908,12 @@ def test_plan_search_prompt_describes_seed_intent(library: Library) -> None:
     assert "empty" in system
 
 
-def test_plan_search_defaults_to_ten_maximum_queries(library: Library) -> None:
-    question_id = record_question(library)
+def test_plan_search_defaults_to_ten_maximum_queries(storage: Storage) -> None:
+    question_id = record_question(storage)
     queries = numbered_queries(10)
     recorder = Recorder(plan_reply(queries))
 
-    result = run(library, recorder, lambda tasks: tasks.plan_search(question_id))
+    result = run(storage, recorder, lambda tasks: tasks.plan_search(question_id))
 
     assert DEFAULT_MAX_INITIAL_QUERIES == 10
     assert result.queries == tuple(queries)
@@ -861,14 +927,14 @@ def test_plan_search_defaults_to_ten_maximum_queries(library: Library) -> None:
     [(10, 1), (10, 4), (10, 10), (12, 1), (12, 12), (3, 2)],
 )
 def test_plan_search_accepts_up_to_the_configured_maximum(
-    library: Library, max_queries: int, returned: int
+    storage: Storage, max_queries: int, returned: int
 ) -> None:
-    question_id = record_question(library)
+    question_id = record_question(storage)
     queries = numbered_queries(returned)
     recorder = Recorder(plan_reply(queries))
 
     result = run(
-        library,
+        storage,
         recorder,
         lambda tasks: tasks.plan_search(question_id, max_queries=max_queries),
     )
@@ -882,26 +948,26 @@ def test_plan_search_accepts_up_to_the_configured_maximum(
     assert len(recorder.requests) == 1
 
 
-def test_plan_search_rejects_an_empty_query_list(library: Library) -> None:
-    question_id = record_question(library)
+def test_plan_search_rejects_an_empty_query_list(storage: Storage) -> None:
+    question_id = record_question(storage)
     recorder = Recorder(plan_reply([]))
 
     with pytest.raises(TaskError, match="at least one query: 0"):
-        run(library, recorder, lambda tasks: tasks.plan_search(question_id))
+        run(storage, recorder, lambda tasks: tasks.plan_search(question_id))
 
     assert len(recorder.requests) == 1
 
 
 @pytest.mark.parametrize("max_queries", [3, 10, 12])
 def test_plan_search_trims_excess_queries_in_order(
-    library: Library, max_queries: int
+    storage: Storage, max_queries: int
 ) -> None:
-    question_id = record_question(library)
+    question_id = record_question(storage)
     queries = numbered_queries(max_queries + 2)
     recorder = Recorder(plan_reply([*queries, "", queries[0]]))
 
     result = run(
-        library,
+        storage,
         recorder,
         lambda tasks: tasks.plan_search(question_id, max_queries=max_queries),
     )
@@ -912,7 +978,7 @@ def test_plan_search_trims_excess_queries_in_order(
 
 @pytest.mark.parametrize("count", [0, -1])
 def test_plan_search_rejects_a_nonpositive_maximum_query_count(
-    library: Library, count: int
+    storage: Storage, count: int
 ) -> None:
     recorder = Recorder(plan_reply(numbered_queries(1)))
 
@@ -921,7 +987,7 @@ def test_plan_search_rejects_a_nonpositive_maximum_query_count(
         TaskError, match=f"maximum query count must be positive: {count}"
     ):
         run(
-            library,
+            storage,
             recorder,
             lambda tasks: tasks.plan_search("missing", max_queries=count),
         )
@@ -930,7 +996,7 @@ def test_plan_search_rejects_a_nonpositive_maximum_query_count(
 
 
 def test_plan_search_preserves_query_wording_and_accepts_literal_seeds(
-    library: Library,
+    storage: Storage,
 ) -> None:
     brief = (
         "# Question\n\n"
@@ -939,13 +1005,13 @@ def test_plan_search_preserves_query_wording_and_accepts_literal_seeds(
         "10.1000/xyz\n"
         "Attention Is All You Need\n"
     )
-    question_id = record_brief(library, brief)
+    question_id = record_brief(storage, brief)
     queries = ["  Sparse   routing  ", "Mixture of Experts", *numbered_queries(8)]
     recorder = Recorder(
         plan_reply(queries, ["10.1000/xyz", "Attention Is All You Need"])
     )
 
-    result = run(library, recorder, lambda tasks: tasks.plan_search(question_id))
+    result = run(storage, recorder, lambda tasks: tasks.plan_search(question_id))
 
     assert result.queries == tuple(
         ["Sparse   routing", "Mixture of Experts", *numbered_queries(8)]
@@ -954,56 +1020,56 @@ def test_plan_search_preserves_query_wording_and_accepts_literal_seeds(
     assert request_payload(recorder.requests[0]) == {"brief": brief}
 
 
-def test_plan_search_requires_the_brief(library: Library) -> None:
+def test_plan_search_requires_the_brief(storage: Storage) -> None:
     recorder = Recorder(plan_reply(numbered_queries(10)))
 
     with pytest.raises(TaskError, match="question not found: missing"):
-        run(library, recorder, lambda tasks: tasks.plan_search("missing"))
+        run(storage, recorder, lambda tasks: tasks.plan_search("missing"))
 
     assert recorder.requests == []
 
 
-def test_plan_search_accepts_an_empty_seed_list(library: Library) -> None:
+def test_plan_search_accepts_an_empty_seed_list(storage: Storage) -> None:
     brief = (
         "# Question\n\n"
         "Which sparse-routing methods hold accuracy at scale?\n\n"
         "Background: Smith et al. (2021), DOI 10.5555/incidental.\n"
     )
-    question_id = record_brief(library, brief)
+    question_id = record_brief(storage, brief)
     recorder = Recorder(plan_reply(numbered_queries(10)))
 
-    result = run(library, recorder, lambda tasks: tasks.plan_search(question_id))
+    result = run(storage, recorder, lambda tasks: tasks.plan_search(question_id))
 
     assert result.seeds == ()
     assert request_payload(recorder.requests[0]) == {"brief": brief}
 
 
 def test_plan_search_accepts_prose_designated_seeds_without_a_heading(
-    library: Library,
+    storage: Storage,
 ) -> None:
     brief = (
         "# Question\n\n"
         "How do sparse routers scale?\n\n"
         "Start from Attention Is All You Need (DOI: 10.1000/xyz) and 10.1000/abc.\n"
     )
-    question_id = record_brief(library, brief)
+    question_id = record_brief(storage, brief)
     seeds = ["Attention Is All You Need", "DOI: 10.1000/xyz"]
     recorder = Recorder(plan_reply(numbered_queries(10), seeds))
 
-    result = run(library, recorder, lambda tasks: tasks.plan_search(question_id))
+    result = run(storage, recorder, lambda tasks: tasks.plan_search(question_id))
 
     assert result.seeds == tuple(seeds)
     assert request_payload(recorder.requests[0]) == {"brief": brief}
 
 
-def test_plan_search_accepts_a_cleaned_up_seed_title(library: Library) -> None:
+def test_plan_search_accepts_a_cleaned_up_seed_title(storage: Storage) -> None:
     brief = "Start with ‘attention is   all you need’."
-    question_id = record_brief(library, brief)
+    question_id = record_brief(storage, brief)
     recorder = Recorder(
         plan_reply(["transformer attention"], ["Attention Is All You Need"])
     )
 
-    result = run(library, recorder, lambda tasks: tasks.plan_search(question_id))
+    result = run(storage, recorder, lambda tasks: tasks.plan_search(question_id))
 
     assert result.seeds == ("Attention Is All You Need",)
 
@@ -1019,12 +1085,12 @@ def test_plan_search_accepts_a_cleaned_up_seed_title(library: Library) -> None:
     ],
 )
 def test_plan_search_trims_seeds_and_discards_blanks(
-    library: Library, seeds: list[str], expected: tuple[str, ...]
+    storage: Storage, seeds: list[str], expected: tuple[str, ...]
 ) -> None:
-    question_id = record_brief(library, "Start with 10.1000/xyz and Sparse routing.")
+    question_id = record_brief(storage, "Start with 10.1000/xyz and Sparse routing.")
     recorder = Recorder(plan_reply(["sparse routers"], seeds))
 
-    result = run(library, recorder, lambda tasks: tasks.plan_search(question_id))
+    result = run(storage, recorder, lambda tasks: tasks.plan_search(question_id))
 
     assert result.seeds == expected
     assert result.queries == ("sparse routers",)
@@ -1053,12 +1119,12 @@ def test_plan_search_trims_seeds_and_discards_blanks(
     ],
 )
 def test_plan_search_rejects_unusable_replies(
-    library: Library, reply: str, detail: str
+    storage: Storage, reply: str, detail: str
 ) -> None:
-    question_id = record_question(library)
+    question_id = record_question(storage)
     recorder = Recorder(reply)
 
     with pytest.raises(TaskError, match=detail):
-        run(library, recorder, lambda tasks: tasks.plan_search(question_id))
+        run(storage, recorder, lambda tasks: tasks.plan_search(question_id))
 
     assert len(recorder.requests) == 1
