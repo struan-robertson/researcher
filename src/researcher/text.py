@@ -6,9 +6,9 @@ import unicodedata
 _WORD = re.compile(r"[^\W_]+")
 
 
-def nonblank(value: str | None) -> str | None:
-    """Return the value unchanged when it contains non-whitespace, else None."""
-    return value if value is not None and value.strip() else None
+def nonblank(value: object) -> str | None:
+    """Return a string unchanged when it contains non-whitespace, else None."""
+    return value if isinstance(value, str) and value.strip() else None
 
 
 def tokenise(text: str | None) -> tuple[str, ...]:

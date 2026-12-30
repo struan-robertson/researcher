@@ -343,16 +343,12 @@ def _locations(work: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     return locations
 
 
-def _text(value: object) -> str | None:
-    return nonblank(value) if isinstance(value, str) else None
-
-
 def _title(work: Mapping[str, Any]) -> str | None:
-    return _text(work.get("title")) or _text(work.get("display_name"))
+    return nonblank(work.get("title")) or nonblank(work.get("display_name"))
 
 
 def _published(work: Mapping[str, Any]) -> str | None:
-    date = _text(work.get("publication_date"))
+    date = nonblank(work.get("publication_date"))
     if date is not None:
         return date
     year = work.get("publication_year")
@@ -371,10 +367,12 @@ def _authors(work: Mapping[str, Any]) -> tuple[str, ...]:
             continue
         author = authorship.get("author")
         name = (
-            _text(author.get("display_name")) if isinstance(author, Mapping) else None
+            nonblank(author.get("display_name"))
+            if isinstance(author, Mapping)
+            else None
         )
         if name is None:
-            name = _text(authorship.get("raw_author_name"))
+            name = nonblank(authorship.get("raw_author_name"))
         if name is not None:
             authors.append(name)
     return tuple(authors)
@@ -418,7 +416,9 @@ def _source(work: Mapping[str, Any]) -> SourceSnapshot:
             metadata["publication_status"] = "published"
         source = primary.get("source")
         venue = (
-            _text(source.get("display_name")) if isinstance(source, Mapping) else None
+            nonblank(source.get("display_name"))
+            if isinstance(source, Mapping)
+            else None
         )
         if venue is not None:
             metadata["venue"] = venue
@@ -440,7 +440,7 @@ def _source(work: Mapping[str, Any]) -> SourceSnapshot:
 def _version(location: Mapping[str, Any] | None) -> str | None:
     if location is None:
         return None
-    return _text(location.get("version"))
+    return nonblank(location.get("version"))
 
 
 def _referenced_works(value: object) -> list[str] | None:

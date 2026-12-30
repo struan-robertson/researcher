@@ -128,6 +128,19 @@ Keep the reported authors in order, the abstract, any DOI assigned to the paper,
 Use the abstract-page link as the source URL and leave absent fields unknown.
 A valid lookup with no entries returns no work; an error feed is a request error.
 
+** Semantic Scholar
+
+Use Recommendations for one seed with the =all-cs= pool and a limit of at most 500 in provider order; the endpoint has no pagination.
+Use the target batch metadata endpoint for up to 500 identifiers per request, preserving request order and treating missing entries as absent.
+Do not use Semantic Scholar for keyword searches or as a source of PDF locations.
+Return candidates for library ingestion without writing to storage or downloading documents.
+Send an optional API key in the =x-api-key= header and reuse one client and a one-second minimum interval across both APIs during a run.
+Unauthenticated requests use the shared public pool, so local pacing is not a reserved allowance.
+Retry rate-limited and transient server responses for GET recommendation requests through the shared HTTP client.
+Do not replay batch metadata POST requests because the API does not document replay safety.
+Retain the source's primary paper ID, numeric corpus ID, and reported DOI and arXiv ID as identifiers assigned to the paper.
+Retain title, abstract, ordered authors, reported publication date or year, and venue; leave unknown metadata absent and do not infer publication or peer-review status.
+
 * Research loop
 
 Start with a brief defining the question, relevance criteria, constraints and budget.
@@ -261,6 +274,7 @@ Normalise identifiers as follows:
   Apply the same subject class rule when extracting an arXiv article ID from a DOI.
   Retain any publisher DOI separately from the arXiv DOI.
 - OpenAlex :: Store the work ID as an uppercase =W= followed by the supplied digits.
+- Semantic Scholar :: Store the primary paper ID under =semanticscholar= and the numeric corpus ID under =corpusid=, preserving reported spelling and case.
 - Other identifiers :: Preserve the source's spelling and case.
 
 If the identifiers point to different library records, merge those records into the oldest one even if the flash model previously judged them distinct.

@@ -158,6 +158,43 @@ async with httpx.AsyncClient() as client:
 
 Here `library` is a configured `Library`. Use the same query and page size with `next_start`. The candidate returned by `get_work()` is `None` when arXiv has no matching entry. Request failures, incomplete pages and Atom error responses raise `ArXivError`.
 
+## Semantic Scholar adapter
+
+The adapter requests related-paper recommendations for one seed and enriches known identifiers in batches of up to 500. It does not provide keyword search or PDF locations, and it does not write to the library. The CLI does not call it yet.
+
+An API key is optional. Pass one to send it in the `x-api-key` header. Reuse one adapter instance so recommendations and metadata requests share its one-second minimum interval:
+
+```python
+import os
+
+import httpx
+
+from researcher.http import HTTPClient
+from researcher.semanticscholar import SemanticScholar
+from researcher.storage import Identifier
+
+async with httpx.AsyncClient() as client:
+    semantic_scholar = SemanticScholar(
+        HTTPClient(client),
+        api_key=os.environ.get("SEMANTIC_SCHOLAR_API_KEY"),
+    )
+    recommendations = await semantic_scholar.recommend(
+        Identifier("doi", "10.1000/seed"), limit=50
+    )
+    paper_ids = library.ingest(recommendations)
+    enriched = await semantic_scholar.enrich(
+        [
+            Identifier("doi", "10.1000/seed"),
+            Identifier("arxiv", "1706.03762"),
+        ]
+    )
+    paper_ids += library.ingest(
+        [candidate for candidate in enriched if candidate is not None]
+    )
+```
+
+Here `library` is a configured `Library`. Recommendations are ordered by the provider and are not paginated. `enrich()` returns one item per requested identifier in the same order, with `None` where Semantic Scholar has no record. Recommendation requests retry rate limits and transient failures; batch metadata requests are not replayed because the API does not document replay safety.
+
 ## Library API
 
 Pass a sequence of search results to `Library.ingest()` without looking them up or inserting them first.
