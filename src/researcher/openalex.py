@@ -2,22 +2,20 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from importlib.metadata import version
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
 import httpx
 import msgspec
 
 from researcher.errors import UserError
-from researcher.http import HTTPClient, Quota, retry_after
+from researcher.http import HTTPClient, Quota, checked_http_url, retry_after
 from researcher.identity import normalise_identifier
 from researcher.storage import Candidate, Identifier, SourceSnapshot
 from researcher.text import nonblank
 
 BASE_URL = "https://api.openalex.org"
 WORKS_URL = f"{BASE_URL}/works"
-USER_AGENT = f"researcher/{version('researcher')}"
 
 _QUOTA_INTERVAL = 0.5
 _SUPPORTED_NAMESPACES = frozenset({"openalex", "doi", "arxiv"})
@@ -80,7 +78,6 @@ class OpenAlex:
         self._headers = {
             "authorization": f"Bearer {api_key}",
             "accept": "application/json",
-            "user-agent": USER_AGENT,
         }
 
     async def search(
@@ -431,7 +428,7 @@ def _source(work: Mapping[str, Any]) -> SourceSnapshot:
     pdf_locations, pdf_versions = _pdfs(work)
     if pdf_versions:
         metadata["pdf_versions"] = pdf_versions
-    checked = _checked_http_url(work.get("id"))
+    checked = checked_http_url(work.get("id"))
     return SourceSnapshot(
         provider="openalex",
         metadata=metadata,
@@ -483,30 +480,10 @@ def _pdfs(
 
 
 def _direct_pdf_url(value: object) -> str | None:
-    checked = _checked_http_url(value)
+    checked = checked_http_url(value)
     if checked is None:
         return None
     url, host = checked
     if host == "openalex.org" or host.endswith(".openalex.org"):
         return None
     return url
-
-
-def _checked_http_url(value: object) -> tuple[str, str] | None:
-    """Return a usable HTTP(S) URL and its lowercase hostname."""
-    if (
-        not isinstance(value, str)
-        or not value
-        or value != value.strip()
-        or any(character.isspace() for character in value)
-    ):
-        return None
-    try:
-        parsed = urlsplit(value)
-    except ValueError:
-        return None
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        return None
-    if parsed.username is not None or parsed.password is not None:
-        return None
-    return value, parsed.hostname.lower()

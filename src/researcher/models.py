@@ -3,7 +3,6 @@
 import os
 import uuid
 from collections.abc import Sequence
-from importlib.metadata import version
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
@@ -24,7 +23,6 @@ from researcher.errors import UserError
 from researcher.http import HTTPClient, Quota
 
 ANTHROPIC_VERSION = "2026-10-21"
-USER_AGENT = f"researcher/{version('researcher')}"
 
 _ANTHROPIC_COMPLETE = ("end_turn", "stop_sequence")
 
@@ -237,7 +235,6 @@ def _headers(endpoint: EndpointSettings, api_key: str) -> dict[str, str]:
         name.lower(): value.replace(CONVERSATION_TOKEN, conversation_id)
         for name, value in endpoint.headers.items()
     }
-    headers.setdefault("user-agent", USER_AGENT)
     if endpoint.api == "anthropic":
         headers.setdefault("anthropic-version", ANTHROPIC_VERSION)
     mode = endpoint.auth_mode

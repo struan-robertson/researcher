@@ -108,6 +108,26 @@ Use the primary location for version and publication evidence, without inferring
 Keep the best open-access PDF URL first when one exists, followed by distinct open-access PDF URLs in provider order and the primary location's PDF if it is open and was not listed.
 Do not treat a landing page or an OpenAlex-hosted content endpoint as a direct publisher or repository PDF URL.
 
+** arXiv
+
+Use the unauthenticated public Atom query API on =export.arxiv.org= for keyword and title searches and lookups by arXiv ID.
+Treat each response as one page of Atom entries, returning an integer start offset for continuation while results remain within arXiv's documented 30,000-result ceiling.
+Request no more than 100 entries per page and reject malformed pages or Atom error feeds.
+Return candidates for library ingestion without writing to storage or downloading documents.
+
+Convert plain provider-neutral search terms to explicit =all:= field clauses joined with =AND=, and title terms to explicit =ti:= clauses joined with =AND=.
+Strip query-language punctuation rather than passing it through as arXiv syntax.
+
+Share one client and quota across all requests from the run, including retries.
+Make no more than one request every three seconds and keep only one request in flight, as required by arXiv's API terms.
+Do not assume a fixed per-IP allowance or rely on quota headers, which arXiv does not document for this API.
+Retry transient failures through the shared HTTP client and report exhausted retries as request failures.
+
+Retain the version reported in each entry's arXiv ID, while treating its first-submission date as the publication date and its latest submission timestamp as the revision.
+Keep the reported authors in order, the abstract, any DOI assigned to the paper, and the direct PDF link for that version.
+Use the abstract-page link as the source URL and leave absent fields unknown.
+A valid lookup with no entries returns no work; an error feed is a request error.
+
 * Research loop
 
 Start with a brief defining the question, relevance criteria, constraints and budget.

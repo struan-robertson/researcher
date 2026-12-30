@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from researcher import http
-from researcher.http import HTTPClient, Quota
+from researcher.http import USER_AGENT, HTTPClient, Quota, checked_http_url
 
 _REAL_SLEEP = asyncio.sleep
 
@@ -49,6 +49,26 @@ def jitter(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 
     monkeypatch.setattr(http.random, "uniform", uniform)
     return windows
+
+
+def test_request_sends_default_user_agent_unless_overridden() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200)
+
+    async def main() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            http_client = HTTPClient(client)
+            await http_client.request("GET", "https://api.test/")
+            await http_client.request(
+                "GET", "https://api.test/", headers={"USER-AGENT": "custom/1"}
+            )
+
+    asyncio.run(main())
+    assert seen[0].headers["user-agent"] == USER_AGENT
+    assert seen[1].headers.get_list("user-agent") == ["custom/1"]
 
 
 def test_retry_replays_identical_request(jitter: list[float]) -> None:
@@ -762,3 +782,46 @@ def test_invalid_client_policy_is_rejected(kwargs: dict[str, float]) -> None:
 def test_invalid_quota_interval_is_rejected(min_interval: float) -> None:
     with pytest.raises(ValueError):
         Quota(min_interval)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("https://api.test", ("https://api.test", "api.test")),
+        ("https://api.test/path?x=1", ("https://api.test/path?x=1", "api.test")),
+        ("http://EXAMPLE.TEST:8080/a", ("http://EXAMPLE.TEST:8080/a", "example.test")),
+    ],
+)
+def test_checked_http_url_accepts_absolute_http_urls(
+    value: object, expected: tuple[str, str]
+) -> None:
+    assert checked_http_url(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        123,
+        b"https://api.test/",
+        "",
+        "relative/path",
+        "/relative/path",
+        "//api.test/path",
+        "ftp://api.test/file",
+        "javascript:alert(1)",
+        "https://user@api.test/",
+        "https://user:secret@api.test/",
+        " https://api.test/",
+        "https://api.test/path ",
+        "https://api.test/a b",
+        "https://api.test/\n",
+        "https://",
+        "http://[::1",
+        "http://[invalid",
+        "https://api.test:bad/",
+        "https://api.test:70000/",
+    ],
+)
+def test_checked_http_url_rejects_unsafe_or_malformed_urls(value: object) -> None:
+    assert checked_http_url(value) is None

@@ -16,9 +16,8 @@ from researcher.config import (
     ModelSettings,
     Settings,
 )
-from researcher.http import HTTPClient
+from researcher.http import USER_AGENT, HTTPClient
 from researcher.models import (
-    USER_AGENT,
     Message,
     ModelClient,
     ModelError,

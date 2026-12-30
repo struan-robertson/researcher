@@ -131,6 +131,33 @@ async with httpx.AsyncClient() as client:
 
 Here `library` is a configured `Library`. Use the same query and page size with the returned cursor. A singleton lookup returns `None` for HTTP 404; request failures and incomplete search responses raise `OpenAlexError`.
 
+## arXiv adapter
+
+The adapter searches arXiv by keywords or title and looks up individual papers by arXiv ID. It returns library candidates without writing to storage or downloading PDFs. It requires no API key. The CLI does not call it yet.
+
+Reuse one adapter instance for a run. It keeps requests at least three seconds apart and never has more than one request in flight, including retries:
+
+```python
+import httpx
+
+from researcher.arxiv import ArXiv
+from researcher.http import HTTPClient
+from researcher.storage import Identifier
+
+async with httpx.AsyncClient() as client:
+    arxiv = ArXiv(HTTPClient(client))
+    page = await arxiv.search("retrieval augmented generation")
+    paper_ids = library.ingest(page.candidates)
+    if page.next_start is not None:
+        next_page = await arxiv.search(
+            "retrieval augmented generation", start=page.next_start
+        )
+        paper_ids += library.ingest(next_page.candidates)
+    candidate = await arxiv.get_work(Identifier("arxiv", "1706.03762"))
+```
+
+Here `library` is a configured `Library`. Use the same query and page size with `next_start`. The candidate returned by `get_work()` is `None` when arXiv has no matching entry. Request failures, incomplete pages and Atom error responses raise `ArXivError`.
+
 ## Library API
 
 Pass a sequence of search results to `Library.ingest()` without looking them up or inserting them first.

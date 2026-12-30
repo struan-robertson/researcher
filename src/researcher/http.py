@@ -7,9 +7,12 @@ import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from importlib.metadata import version
+from urllib.parse import urlsplit
 
 import httpx
 
+USER_AGENT = f"researcher/{version('researcher')}"
 _RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
 _REPLAYABLE_METHODS = frozenset({"GET", "HEAD"})
 _TRANSIENT_ERRORS = (
@@ -23,6 +26,28 @@ _TRANSIENT_ERRORS = (
 )
 _BACKOFF_BASE = 1.0
 _BACKOFF_CAP = 8.0
+
+
+def checked_http_url(value: object) -> tuple[str, str] | None:
+    """Return a usable HTTP(S) URL and its lowercase hostname."""
+    if (
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+        or any(character.isspace() for character in value)
+    ):
+        return None
+    try:
+        parsed = urlsplit(value)
+        _ = parsed.port
+        hostname = parsed.hostname
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not hostname:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    return value, hostname.lower()
 
 
 class Quota:
@@ -111,8 +136,11 @@ class HTTPClient:
         max_attempts = self._max_attempts if replay_safe else 1
         if quota is None:
             quota = Quota()
+        request_headers = dict(headers or {})
+        if not any(name.lower() == "user-agent" for name in request_headers):
+            request_headers["user-agent"] = USER_AGENT
         request = self._client.build_request(
-            method, url, params=params, headers=headers, json=json
+            method, url, params=params, headers=request_headers, json=json
         )
         async with asyncio.timeout(self._total_timeout):
             for attempt in range(1, max_attempts):
