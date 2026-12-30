@@ -4,7 +4,7 @@ import asyncio
 import math
 import random
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 
@@ -53,7 +53,7 @@ class Quota:
                 return
             await asyncio.sleep(self._next_start - now)
 
-    def _defer(self, delay: float) -> None:
+    def defer(self, delay: float) -> None:
         """Keep the scope from starting another attempt for delay seconds."""
         self._next_start = max(self._next_start, time.monotonic() + delay)
 
@@ -89,6 +89,7 @@ class HTTPClient:
         *,
         quota: Quota | None = None,
         replay_safe: bool | None = None,
+        should_retry: Callable[[httpx.Response], bool] | None = None,
         params: Mapping[str, str | int | float | bool | None] | None = None,
         headers: Mapping[str, str] | None = None,
         json: object = None,
@@ -100,10 +101,13 @@ class HTTPClient:
         Final transport failures re-raise and final HTTP responses are returned
         unexamined. Without a shared quota, cooldowns affect only this request.
         GET and HEAD replay by default. Set replay_safe explicitly to enable
-        or disable replay for any method.
+        or disable replay for any method. The default retry policy retries
+        statuses 429, 502, 503 and 504; should_retry replaces that test
+        for the request while leaving cooldown handling unchanged.
         """
         if replay_safe is None:
             replay_safe = method.upper() in _REPLAYABLE_METHODS
+        retry = _default_should_retry if should_retry is None else should_retry
         max_attempts = self._max_attempts if replay_safe else 1
         if quota is None:
             quota = Quota()
@@ -119,7 +123,7 @@ class HTTPClient:
                 except _TRANSIENT_ERRORS:
                     deferred = False
                 else:
-                    if response.status_code not in _RETRYABLE_STATUSES:
+                    if not retry(response):
                         return response
 
                 if not deferred:
@@ -139,14 +143,18 @@ class HTTPClient:
         if response.status_code not in (429, 503):
             return response, False
 
-        cooldown = _retry_after(response)
+        cooldown = retry_after(response)
         if cooldown is None and response.status_code == 429:
             cooldown = _jitter_delay(attempt)
         if cooldown is None:
             return response, False
 
-        quota._defer(cooldown)
+        quota.defer(cooldown)
         return response, True
+
+
+def _default_should_retry(response: httpx.Response) -> bool:
+    return response.status_code in _RETRYABLE_STATUSES
 
 
 def _jitter_delay(attempt: int) -> float:
@@ -155,7 +163,7 @@ def _jitter_delay(attempt: int) -> float:
     return random.uniform(0.0, window)
 
 
-def _retry_after(response: httpx.Response) -> float | None:
+def retry_after(response: httpx.Response) -> float | None:
     """Server-requested delay in seconds, or None when the header is unusable."""
     value = response.headers.get("retry-after")
     if value is None:

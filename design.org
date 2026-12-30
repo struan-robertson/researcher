@@ -86,6 +86,28 @@ Retry eligible failures once by default with capped, jittered backoff.
 Replay only GET and HEAD by default, allowing other methods only when an integration establishes that replay is safe.
 After retries are exhausted, exclude items whose metadata could not be retrieved from the current run and issue an operational warning rather than storing a failed-result record.
 
+** OpenAlex
+
+Use the Works API for keyword and title searches, papers citing one OpenAlex work, and individual metadata lookups by OpenAlex ID, DOI or arXiv ID.
+Return one page at a time in provider order, with an opaque cursor for continuation, and request no more than 100 works per page.
+Pass through the next cursor even if a page is empty.
+Reject partial search responses rather than treating them as exhaustive.
+Keep cited work IDs separate from identifiers assigned to the returned paper.
+Return candidates for library ingestion without writing to storage or downloading documents.
+
+Send the user's API key in the bearer header and share one client and quota across all requests using that key during the run.
+Pace the client's requests at two per second to stay within the lowest keyed limit for large Boolean searches.
+Use the server's =Retry-After= for throttling rather than assuming a fixed reset time or a separate budget per endpoint.
+On reported daily-budget exhaustion, return an error without replaying the request and defer the quota to the reset in =X-RateLimit-Reset= if =Retry-After= is unusable.
+Retry transient server failures through the shared HTTP client but do not replay a query the service reports as too broad to finish.
+
+Reconstruct abstracts from word positions and retain authors in byline order.
+Retain the work's own identifiers, including the DOIs OpenAlex assigns to its locations.
+Preserve a queried OpenAlex ID when the API resolves it to a surviving ID, but do not treat a requested DOI or arXiv version as an identifier reported by the source.
+Use the primary location for version and publication evidence, without inferring peer review from a venue name or the existence of a PDF.
+Keep the best open-access PDF URL first when one exists, followed by distinct open-access PDF URLs in provider order and the primary location's PDF if it is open and was not listed.
+Do not treat a landing page or an OpenAlex-hosted content endpoint as a direct publisher or repository PDF URL.
+
 * Research loop
 
 Start with a brief defining the question, relevance criteria, constraints and budget.

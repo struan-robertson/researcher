@@ -156,6 +156,99 @@ def test_permanent_status_is_returned_without_retry(
 
 
 @pytest.mark.parametrize(
+    ("status", "expected_attempts"), [(500, 1), (502, 2), (504, 2)]
+)
+def test_default_retry_statuses_are_unchanged(
+    status: int, expected_attempts: int, jitter: list[float]
+) -> None:
+    attempts: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(request)
+        return httpx.Response(status)
+
+    async def main() -> httpx.Response:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await HTTPClient(client).request("GET", "https://api.test/")
+
+    assert asyncio.run(main()).status_code == status
+    assert len(attempts) == expected_attempts
+
+
+def test_response_predicate_can_add_500(jitter: list[float]) -> None:
+    attempts: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(request)
+        return httpx.Response(500 if len(attempts) == 1 else 200)
+
+    async def main() -> httpx.Response:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await HTTPClient(client).request(
+                "GET",
+                "https://api.test/",
+                should_retry=lambda response: (
+                    response.status_code in {429, 500, 502, 503, 504}
+                ),
+            )
+
+    assert asyncio.run(main()).status_code == 200
+    assert len(attempts) == 2
+
+
+def test_response_predicate_can_decline_default_retry(jitter: list[float]) -> None:
+    attempts: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(request)
+        return httpx.Response(504)
+
+    async def main() -> httpx.Response:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await HTTPClient(client).request(
+                "GET",
+                "https://api.test/",
+                should_retry=lambda response: response.status_code != 504,
+            )
+
+    assert asyncio.run(main()).status_code == 504
+    assert len(attempts) == 1
+
+
+def test_predicate_declined_rate_limit_still_defers_scope(
+    clock: MockClock, jitter: list[float]
+) -> None:
+    quota = Quota()
+    starts: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        starts.append(clock.now)
+        if len(starts) == 1:
+            return httpx.Response(429, headers={"retry-after": "7"})
+        return httpx.Response(200)
+
+    async def main() -> tuple[httpx.Response, httpx.Response]:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            http_client = HTTPClient(client, max_attempts=3)
+            first = await http_client.request(
+                "GET",
+                "https://api.test/first",
+                quota=quota,
+                should_retry=lambda response: response.status_code != 429,
+            )
+            second = await http_client.request(
+                "GET", "https://api.test/second", quota=quota
+            )
+            return first, second
+
+    first, second = asyncio.run(main())
+    assert first.status_code == 429 and second.status_code == 200
+    assert len(starts) == 2
+    assert starts[1] - starts[0] == pytest.approx(7.0)
+    assert clock.sleeps == [7.0]
+
+
+@pytest.mark.parametrize(
     "error_type", [httpx.ConnectTimeout, httpx.ReadTimeout, httpx.WriteTimeout]
 )
 def test_timeout_errors_are_retried(
@@ -445,7 +538,7 @@ def test_cooldown_imposed_while_waiting_is_respected() -> None:
             )
             await _REAL_SLEEP(0.01)
             # A rate limit on another request of the same scope.
-            quota._defer(0.3)
+            quota.defer(0.3)
             await waiter
 
     asyncio.run(main())

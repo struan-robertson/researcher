@@ -104,6 +104,33 @@ Custom headers support `{conversation_id}`, which the client generates afresh fo
 Use the same `quota_scope` value on endpoint profiles that share a documented quota.
 Automatic retries do not replay inference requests.
 
+## OpenAlex adapter
+
+The adapter searches works by keyword or title, finds works citing a given OpenAlex work, and looks up individual works by OpenAlex ID, DOI or arXiv ID. It does not write to the library or download PDFs. The CLI does not call it yet.
+
+Supply an [OpenAlex API key](https://help.openalex.org/api/authentication/) and reuse the adapter across requests to share its quota and cooldowns:
+
+```python
+import os
+
+import httpx
+
+from researcher.http import HTTPClient
+from researcher.openalex import OpenAlex
+
+async with httpx.AsyncClient() as client:
+    openalex = OpenAlex(HTTPClient(client), api_key=os.environ["OPENALEX_API_KEY"])
+    page = await openalex.search("retrieval augmented generation")
+    paper_ids = library.ingest(page.candidates)
+    if page.next_cursor is not None:
+        next_page = await openalex.search(
+            "retrieval augmented generation", cursor=page.next_cursor
+        )
+        paper_ids += library.ingest(next_page.candidates)
+```
+
+Here `library` is a configured `Library`. Use the same query and page size with the returned cursor. A singleton lookup returns `None` for HTTP 404; request failures and incomplete search responses raise `OpenAlexError`.
+
 ## Library API
 
 Pass a sequence of search results to `Library.ingest()` without looking them up or inserting them first.
